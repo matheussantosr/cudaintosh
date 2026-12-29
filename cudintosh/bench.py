@@ -1,0 +1,175 @@
+"""Train the same small GPT on PyTorch mps, PyTorch CPU and MLX, and compare time per step and memory.
+
+    python -m cudintosh.bench                      # all backends, "small" preset
+    python -m cudintosh.bench --backends mps mlx --steps 200
+
+Each backend runs in its own process so memory numbers do not leak from one run into the next.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import resource
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from cudintosh.config import PRESETS, preset
+
+BACKENDS = ["mps", "cpu", "mlx"]
+EXTRA_BACKENDS = ["mps-sdpa", "mlx-sdpa", "mlx-compiled"]
+RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
+
+
+def versions() -> dict:
+    out = {"python": platform.python_version(), "macos": platform.mac_ver()[0]}
+    try:
+        out["chip"] = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True
+        ).stdout.strip()
+        out["ram_gb"] = round(int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30)
+    except Exception:
+        pass
+    for mod in ("torch", "mlx.core", "numpy"):
+        try:
+            out[mod.split(".")[0]] = __import__(mod, fromlist=["__version__"]).__version__
+        except Exception:
+            pass
+    return out
+
+
+def run_worker(backend: str, args) -> dict:
+    from cudintosh import data, train
+
+    ds = data.load()
+    cfg = preset(args.preset, vocab_size=ds.vocab_size, batch_size=args.batch_size, block_size=args.block_size)
+    if backend.startswith("mlx"):
+        gen = train.train_mlx(cfg, ds, args.steps, sdpa=backend == "mlx-sdpa", compile=backend == "mlx-compiled")
+    else:
+        device = "cpu" if backend == "cpu" else "mps"
+        act_factory = None
+        if backend == "mps-metal-gelu":
+            from cudintosh.kernels import MetalGELU
+
+            act_factory = MetalGELU
+        gen = train.train_torch(cfg, ds, args.steps, device=device, sdpa=backend == "mps-sdpa", act_factory=act_factory)
+
+    records = []
+    params = None
+    for r in gen:
+        if r["event"] == "start":
+            params = r["params"]
+            continue
+        records.append(r)
+        if r["step"] % max(1, args.steps // 10) == 0 or r["step"] == args.steps - 1:
+            print(f"  [{backend}] step {r['step']:4d}  loss {r['loss']:.4f}  {r['ms']:8.1f} ms", file=sys.stderr, flush=True)
+
+    tokens_per_step = cfg.batch_size * cfg.block_size
+    summary = train.summarize(records, args.warmup, tokens_per_step)
+    peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes on macOS
+    if backend.startswith("mlx"):
+        import mlx.core as mx
+
+        mem = {"peak_gpu_bytes": mx.get_peak_memory(), "gpu_mem_kind": "mx.get_peak_memory (true peak)"}
+    elif backend.startswith("mps"):
+        import torch
+
+        mem = {
+            "peak_gpu_bytes": max(r["mem"] for r in records),
+            "gpu_mem_kind": "max of torch.mps.current_allocated_memory sampled after forward, backward and optimizer step",
+            "driver_bytes_end": torch.mps.driver_allocated_memory(),
+        }
+    else:
+        mem = {}
+    return {
+        "backend": backend,
+        "config": cfg.as_dict(),
+        "params": params,
+        "tokens_per_step": tokens_per_step,
+        **summary,
+        **mem,
+        "peak_rss_bytes": peak_rss,
+        "losses": [r["loss"] for r in records],
+        "ms": [r["ms"] for r in records],
+    }
+
+
+def fmt_bytes(n) -> str:
+    if not n:
+        return "-"
+    return f"{n / 2**20:,.0f} MB"
+
+
+def print_table(results: list[dict]) -> None:
+    base = next((r for r in results if r["backend"] == "mps"), None)
+    hdr = f"{'backend':<16}{'ms/step':>10}{'p10-p90':>16}{'tok/s':>10}{'vs mps':>8}{'gpu mem':>10}{'rss':>10}{'loss':>8}"
+    print(hdr)
+    print("-" * len(hdr))
+    for r in results:
+        if "error" in r:
+            print(f"{r['backend']:<16} FAILED: {r['error']}")
+            continue
+        speed = f"{base['ms_median'] / r['ms_median']:.2f}x" if base and "error" not in base else "-"
+        spread = f"{r['ms_p10']:.1f}-{r['ms_p90']:.1f}"
+        print(
+            f"{r['backend']:<16}{r['ms_median']:>10.1f}{spread:>16}{r['tokens_per_s']:>10,.0f}{speed:>8}"
+            f"{fmt_bytes(r.get('peak_gpu_bytes')):>10}{fmt_bytes(r['peak_rss_bytes']):>10}{r['loss_last10_mean']:>8.3f}"
+        )
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--backends", nargs="+", default=BACKENDS, choices=BACKENDS + EXTRA_BACKENDS)
+    p.add_argument("--preset", default="small", choices=list(PRESETS))
+    p.add_argument("--steps", type=int, default=100, help="steps per backend (GPU backends)")
+    p.add_argument("--cpu-steps", type=int, default=30, help="steps for the CPU backend, which is much slower")
+    p.add_argument("--warmup", type=int, default=10, help="steps excluded from timing")
+    p.add_argument("--batch-size", type=int)
+    p.add_argument("--block-size", type=int)
+    p.add_argument("--out", type=Path, help="where to save the JSON results (default: runs/bench-<time>.json)")
+    p.add_argument("--worker", help=argparse.SUPPRESS)
+    args = p.parse_args(argv)
+
+    if args.worker:
+        print(json.dumps(run_worker(args.worker, args)))
+        return
+
+    from cudintosh.data import download
+
+    download()
+    cfg = preset(args.preset, batch_size=args.batch_size, block_size=args.block_size)
+    info = versions()
+    print(f"{info.get('chip', '?')} {info.get('ram_gb', '?')} GB, macOS {info['macos']}, "
+          f"torch {info.get('torch')}, mlx {info.get('mlx')}")
+    print(f"preset {args.preset}: {cfg.n_layer} layers, {cfg.n_head} heads, n_embd {cfg.n_embd}, "
+          f"block {cfg.block_size}, batch {cfg.batch_size}\n")
+
+    results = []
+    for backend in args.backends:
+        steps = args.cpu_steps if backend == "cpu" else args.steps
+        cmd = [sys.executable, "-m", "cudintosh.bench", "--worker", backend, "--preset", args.preset,
+               "--steps", str(steps), "--warmup", str(min(args.warmup, steps // 2))]
+        if args.batch_size:
+            cmd += ["--batch-size", str(args.batch_size)]
+        if args.block_size:
+            cmd += ["--block-size", str(args.block_size)]
+        print(f"running {backend} ({steps} steps)", flush=True)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            results.append({"backend": backend, "error": f"exit code {proc.returncode}"})
+            continue
+        results.append(json.loads(proc.stdout.strip().splitlines()[-1]))
+
+    print()
+    print_table(results)
+    out = args.out or RUNS_DIR / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"machine": info, "preset": args.preset, "results": results}, indent=1))
+    print(f"\nsaved {out}")
+
+
+if __name__ == "__main__":
+    main()
