@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cudintosh · live training</title>
+<style>
+  .viz-root {
+    color-scheme: dark;
+    --surface-0: #111111;
+    --surface-1: #191919;
+    --border: #2c2c2c;
+    --grid: #262626;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --series-1: #338ced;   /* PyTorch (mps) */
+    --series-2: #e76624;   /* cudintosh */
+    --series-3: #00a888;   /* MLX */
+    --series-4: #d28e05;
+    --series-5: #e24d8b;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:where(:not([data-theme="dark"])) .viz-root {
+      color-scheme: light;
+      --surface-0: #f6f6f6;
+      --surface-1: #ffffff;
+      --border: #e2e2e2;
+      --grid: #efefef;
+      --text-primary: #191919;
+      --text-secondary: #666666;
+      --series-1: #257de0;
+      --series-2: #f47230;
+      --series-3: #00b894;
+      --series-4: #f2a600;
+      --series-5: #ee7fac;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body.viz-root {
+    background: var(--surface-0);
+    color: var(--text-primary);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  main { max-width: 1200px; margin: 0 auto; padding: 28px 24px 48px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 22px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+  h1 span { color: var(--text-secondary); font-weight: 400; }
+  .meta { color: var(--text-secondary); font-size: 12.5px; margin-top: 6px; }
+  .status { display: flex; gap: 10px; align-items: center; font-size: 12.5px; color: var(--text-secondary); }
+  .pill { border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; background: var(--surface-1); }
+  .pill b { color: var(--text-primary); font-weight: 600; }
+  .progress { height: 2px; background: var(--grid); margin: 18px 0 22px; border-radius: 2px; overflow: hidden; }
+  .progress div { height: 100%; width: 0; background: var(--text-secondary); transition: width .3s; }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+  .card .name { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .card .dot { width: 10px; height: 10px; border-radius: 50%; }
+  .card .hero { font-size: 34px; font-weight: 650; margin: 10px 0 2px; letter-spacing: -0.02em; }
+  .card .hero small { font-size: 14px; color: var(--text-secondary); font-weight: 400; margin-left: 4px; }
+  .card .speed { font-size: 13px; color: var(--text-secondary); min-height: 18px; }
+  .card .speed b { color: var(--text-primary); }
+  .card dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 12px 0 0; font-size: 12.5px; }
+  .card dt { color: var(--text-secondary); }
+  .card dd { margin: 0; text-align: right; }
+
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
+  @media (max-width: 860px) { .charts { grid-template-columns: 1fr; } }
+  .chart { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px 8px; position: relative; }
+  .chart h2 { font-size: 13px; font-weight: 600; margin: 0 0 2px; }
+  .chart p { font-size: 12px; color: var(--text-secondary); margin: 0 0 8px; }
+  .chart canvas { width: 100%; height: 260px; display: block; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-secondary); margin: 4px 0 6px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 14px; height: 2px; vertical-align: middle; margin-right: 6px; border-radius: 2px; }
+  .tip { position: absolute; pointer-events: none; background: var(--surface-0); border: 1px solid var(--border);
+         border-radius: 8px; padding: 7px 9px; font-size: 12px; display: none; white-space: nowrap; z-index: 2;
+         box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+  .tip .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+  .tip .sw { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+
+  .foot { display: flex; justify-content: space-between; align-items: center; margin-top: 14px; font-size: 12px; color: var(--text-secondary); gap: 12px; flex-wrap: wrap; }
+  button { font: inherit; color: var(--text-primary); background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; background: var(--surface-1); border-radius: 12px; overflow: hidden; }
+  th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--grid); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--text-secondary); font-weight: 500; }
+</style>
+</head>
+<body class="viz-root">
+<main>
+  <header>
+    <div>
+      <h1>cudintosh <span>live training</span></h1>
+      <div class="meta" id="meta">connecting…</div>
+    </div>
+    <div class="status">
+      <span class="pill">thermal <b id="thermal">–</b></span>
+      <span class="pill" id="state">starting</span>
+    </div>
+  </header>
+  <div class="progress"><div id="bar"></div></div>
+
+  <section class="cards" id="cards"></section>
+
+  <section class="charts">
+    <div class="chart" data-metric="ms">
+      <h2>Time per step</h2>
+      <p>ms, lower is better · each step ends with a full GPU sync</p>
+      <div class="legend"></div>
+      <canvas></canvas>
+      <div class="tip"></div>
+    </div>
+    <div class="chart" data-metric="loss">
+      <h2>Training loss</h2>
+      <p>cross-entropy · same model, same batches in every lane</p>
+      <div class="legend"></div>
+      <canvas></canvas>
+      <div class="tip"></div>
+    </div>
+  </section>
+
+  <div class="foot">
+    <span id="note">Lanes take turns, one step each, so they share the GPU and its temperature.
+      *PyTorch lanes run in one process, so their memory figure counts all of them together.</span>
+    <button id="toggle-table">Show table</button>
+  </div>
+  <div id="table-wrap" hidden></div>
+</main>
+
+<script>
+const THERMAL = ["nominal", "fair", "serious", "critical"];
+const WINDOW = 20; // steps in the rolling median
+let meta = null;
+const data = {}; // lane -> array indexed by step
+
+const css = (v) => getComputedStyle(document.body).getPropertyValue(v).trim();
+const color = (i) => css(`--series-${i + 1}`);
+const fmt = (x, d = 1) => x.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+const mb = (b) => b ? `${fmt(b / 2 ** 20, 0)} MB` : "–";
+
+function median(a) {
+  if (!a.length) return NaN;
+  const s = [...a].sort((x, y) => x - y), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+function recent(lane) {
+  const rows = (data[lane] || []).filter(Boolean);
+  return rows.slice(Math.max(1, rows.length - WINDOW)); // step 0 is warm-up, never counted
+}
+
+async function init() {
+  meta = await (await fetch("/meta")).json();
+  const m = meta.machine, c = meta.config;
+  document.getElementById("meta").textContent =
+    `${m.chip} · ${m.ram_gb} GB · macOS ${m.macos} · torch ${m.torch}${m.mlx ? " · mlx " + m.mlx : ""} — ` +
+    `${meta.preset} GPT: ${c.n_layer} layers, ${c.n_head} heads, d=${c.n_embd}, context ${c.block_size}, batch ${c.batch_size}`;
+  const cards = document.getElementById("cards");
+  meta.lanes.forEach((l, i) => {
+    data[l.id] = [];
+    cards.insertAdjacentHTML("beforeend", `
+      <div class="card" id="card-${l.id}">
+        <div class="name"><span class="dot" style="background:${color(i)}"></span>${l.name}</div>
+        <div class="hero"><span class="v">–</span><small>ms / step</small></div>
+        <div class="speed"></div>
+        <dl>
+          <dt>tokens / s</dt><dd class="tok">–</dd>
+          <dt>loss</dt><dd class="loss">–</dd>
+          <dt>${l.id === "mlx" || l.id === "mlx-compiled" ? "MLX memory" : "torch mps memory*"}</dt><dd class="mem">–</dd>
+          <dt>step</dt><dd class="step">–</dd>
+        </dl>
+      </div>`);
+  });
+  document.querySelectorAll(".legend").forEach((el) => {
+    el.innerHTML = meta.lanes.map((l, i) => `<span><i style="background:${color(i)}"></i>${l.name}</span>`).join("");
+  });
+  connect();
+}
+
+function connect() {
+  const es = new EventSource("/events");
+  es.addEventListener("steps", (e) => {
+    for (const r of JSON.parse(e.data)) {
+      data[r.lane][r.step] = r;
+      document.getElementById("thermal").textContent = THERMAL[r.thermal] ?? "unknown";
+    }
+    document.getElementById("state").textContent = "training";
+    schedule();
+  });
+  es.addEventListener("done", () => {
+    es.close();
+    document.getElementById("state").textContent = "finished";
+    schedule();
+  });
+  es.onerror = () => { document.getElementById("state").textContent = "disconnected"; };
+}
+
+let pending = false;
+function schedule() {
+  if (pending) return;
+  pending = true;
+  requestAnimationFrame(() => { pending = false; render(); });
+}
+
+function render() {
+  const base = median(recent("mps").map((r) => r.ms));
+  let maxStep = 0;
+  meta.lanes.forEach((l) => {
+    const rows = recent(l.id), all = data[l.id].filter(Boolean);
+    if (!all.length) return;
+    const last = all[all.length - 1];
+    maxStep = Math.max(maxStep, last.step + 1);
+    const ms = median(rows.map((r) => r.ms));
+    const card = document.getElementById(`card-${l.id}`);
+    card.querySelector(".v").textContent = isNaN(ms) ? "–" : fmt(ms);
+    card.querySelector(".tok").textContent = isNaN(ms) ? "–" : fmt(median(rows.map((r) => r.tok_s)), 0);
+    card.querySelector(".loss").textContent = fmt(last.loss, 3);
+    card.querySelector(".mem").textContent = mb(last.mem);
+    card.querySelector(".step").textContent = `${last.step + 1} / ${meta.steps}`;
+    const sp = card.querySelector(".speed");
+    if (l.id !== "mps" && !isNaN(base) && !isNaN(ms)) {
+      const x = base / ms;
+      sp.innerHTML = `<b>${fmt(x, 2)}×</b> ${x >= 1 ? "faster than" : "the speed of"} PyTorch (mps), median of last ${WINDOW} steps`;
+    } else if (l.id === "mps") {
+      sp.textContent = "baseline";
+    }
+  });
+  document.getElementById("bar").style.width = `${(100 * maxStep) / meta.steps}%`;
+  document.querySelectorAll(".chart").forEach(drawChart);
+  if (!document.getElementById("table-wrap").hidden) renderTable();
+}
+
+function series(metric) {
+  return meta.lanes.map((l, i) => ({
+    lane: l, color: color(i),
+    pts: data[l.id].filter(Boolean).filter((r) => metric !== "ms" || r.step > 0).map((r) => [r.step, r[metric]]),
+  }));
+}
+
+function niceTicks(lo, hi, n = 4) {
+  const span = hi - lo || 1, step0 = span / n, mag = 10 ** Math.floor(Math.log10(step0));
+  const step = [1, 2, 2.5, 5, 10].map((k) => k * mag).find((s) => s >= step0);
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+
+function drawChart(el) {
+  const metric = el.dataset.metric, canvas = el.querySelector("canvas");
+  const dpr = window.devicePixelRatio || 1, W = canvas.clientWidth, H = canvas.clientHeight;
+  if (canvas.width !== W * dpr) { canvas.width = W * dpr; canvas.height = H * dpr; }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const S = series(metric), pts = S.flatMap((s) => s.pts);
+  if (!pts.length) return;
+  const pad = { l: 44, r: 84, t: 8, b: 22 };
+  const xMax = Math.max(meta.steps - 1, 1);
+  let yLo = Math.min(...pts.map((p) => p[1])), yHi = Math.max(...pts.map((p) => p[1]));
+  if (metric === "ms") {
+    // Robust range: ignore rare spikes so the steady state stays readable.
+    const v = pts.map((p) => p[1]).sort((a, b) => a - b);
+    yHi = v[Math.floor(0.98 * (v.length - 1))] * 1.08; yLo = 0;
+  } else {
+    const m = (yHi - yLo) * 0.06; yLo -= m; yHi += m;
+  }
+  const X = (s) => pad.l + (s / xMax) * (W - pad.l - pad.r);
+  const Y = (v) => pad.t + (1 - (Math.min(v, yHi) - yLo) / (yHi - yLo || 1)) * (H - pad.t - pad.b);
+  el._geom = { X, Y, S, pad, W, H, xMax };
+
+  ctx.font = "11px -apple-system, sans-serif";
+  ctx.fillStyle = css("--text-secondary");
+  ctx.strokeStyle = css("--grid");
+  ctx.lineWidth = 1;
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (const t of niceTicks(yLo, yHi)) {
+    const y = Math.round(Y(t)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    ctx.fillText(metric === "ms" ? fmt(t, 0) : fmt(t, 2), pad.l - 6, y);
+  }
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  for (const t of niceTicks(0, xMax, 5)) ctx.fillText(fmt(t, 0), X(t), H - pad.b + 6);
+
+  const labels = [];
+  for (const s of S) {
+    if (!s.pts.length) continue;
+    ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.lineJoin = "round";
+    ctx.beginPath();
+    s.pts.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y))));
+    ctx.stroke();
+    const tail = s.pts.slice(-WINDOW).map((p) => p[1]);
+    const lastV = metric === "ms" ? median(tail) : s.pts[s.pts.length - 1][1];
+    labels.push({ y: Y(lastV), x: X(s.pts[s.pts.length - 1][0]), text: s.lane.name, color: s.color });
+  }
+  // Direct labels at the line ends, nudged apart so they never overlap.
+  labels.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < labels.length; i++) labels[i].y = Math.max(labels[i].y, labels[i - 1].y + 14);
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  for (const lb of labels) {
+    ctx.fillStyle = css("--text-primary");
+    ctx.fillText(lb.text, Math.min(lb.x + 8, W - pad.r + 8), lb.y);
+  }
+  if (el._hover != null) drawCrosshair(el, ctx);
+}
+
+function drawCrosshair(el, ctx) {
+  const { X, Y, S, pad, H } = el._geom, step = el._hover;
+  const x = Math.round(X(step)) + 0.5;
+  ctx.strokeStyle = css("--text-secondary"); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, H - pad.b); ctx.stroke();
+  const rows = [];
+  for (const s of S) {
+    const p = s.pts.find((q) => q[0] === step);
+    if (!p) continue;
+    ctx.fillStyle = s.color; ctx.strokeStyle = css("--surface-1"); ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), 4, 0, 7); ctx.fill(); ctx.stroke();
+    rows.push(`<div class="row"><span><span class="sw" style="background:${s.color}"></span>${s.lane.name}</span>` +
+              `<b>${el.dataset.metric === "ms" ? fmt(p[1]) + " ms" : fmt(p[1], 3)}</b></div>`);
+  }
+  const tip = el.querySelector(".tip");
+  if (!rows.length) { tip.style.display = "none"; return; }
+  tip.innerHTML = `<div style="color:var(--text-secondary);margin-bottom:3px">step ${step}</div>` + rows.join("");
+  tip.style.display = "block";
+  const canvas = el.querySelector("canvas");
+  const left = canvas.offsetLeft + X(step) + 12;
+  tip.style.left = `${Math.min(left, el.clientWidth - tip.offsetWidth - 8)}px`;
+  tip.style.top = `${canvas.offsetTop + 8}px`;
+}
+
+document.querySelectorAll(".chart").forEach((el) => {
+  const canvas = el.querySelector("canvas");
+  canvas.addEventListener("mousemove", (e) => {
+    if (!el._geom) return;
+    const { pad, W, xMax } = el._geom, r = canvas.getBoundingClientRect();
+    const frac = (e.clientX - r.left - pad.l) / (W - pad.l - pad.r);
+    el._hover = Math.max(0, Math.min(xMax, Math.round(frac * xMax)));
+    drawChart(el);
+  });
+  canvas.addEventListener("mouseleave", () => { el._hover = null; el.querySelector(".tip").style.display = "none"; drawChart(el); });
+});
+window.addEventListener("resize", schedule);
+
+function renderTable() {
+  const rows = meta.lanes.map((l) => {
+    const r = recent(l.id), all = data[l.id].filter(Boolean);
+    if (!all.length) return `<tr><td>${l.name}</td><td colspan="5">waiting</td></tr>`;
+    const ms = median(r.map((x) => x.ms)), last = all[all.length - 1];
+    return `<tr><td>${l.name}</td><td>${last.step + 1}</td><td>${fmt(ms)}</td>` +
+           `<td>${fmt(median(r.map((x) => x.tok_s)), 0)}</td><td>${fmt(last.loss, 3)}</td><td>${mb(last.mem)}</td></tr>`;
+  }).join("");
+  document.getElementById("table-wrap").innerHTML =
+    `<table><thead><tr><th>lane</th><th>steps</th><th>ms / step (median, last ${WINDOW})</th><th>tokens / s</th>` +
+    `<th>loss</th><th>GPU memory</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+document.getElementById("toggle-table").addEventListener("click", (e) => {
+  const wrap = document.getElementById("table-wrap");
+  wrap.hidden = !wrap.hidden;
+  e.target.textContent = wrap.hidden ? "Show table" : "Hide table";
+  if (!wrap.hidden) renderTable();
+});
+
+init();
+</script>
+</body>
+</html>
