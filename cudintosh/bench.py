@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from cudintosh.config import PRESETS, preset
+from cudintosh.thermal import thermal_name, thermal_state
 
 BACKENDS = ["mps", "cpu", "mlx"]
 EXTRA_BACKENDS = ["mps-sdpa", "mlx-sdpa", "mlx-compiled"]
@@ -63,6 +64,7 @@ def run_worker(backend: str, args) -> dict:
         if r["event"] == "start":
             params = r["params"]
             continue
+        r["thermal"] = thermal_state()
         records.append(r)
         if r["step"] % max(1, args.steps // 10) == 0 or r["step"] == args.steps - 1:
             print(f"  [{backend}] step {r['step']:4d}  loss {r['loss']:.4f}  {r['ms']:8.1f} ms", file=sys.stderr, flush=True)
@@ -92,9 +94,19 @@ def run_worker(backend: str, args) -> dict:
         **summary,
         **mem,
         "peak_rss_bytes": peak_rss,
+        "nominal_share": sum(r["thermal"] == 0 for r in records[args.warmup:]) / max(1, len(records) - args.warmup),
         "losses": [r["loss"] for r in records],
         "ms": [r["ms"] for r in records],
+        "thermal": [r["thermal"] for r in records],
     }
+
+
+def wait_cool(max_s: float) -> None:
+    t0 = time.time()
+    if thermal_state() > 0 and max_s > 0:
+        print(f"  waiting for the thermal state to return to nominal (now {thermal_name()})", flush=True)
+    while thermal_state() > 0 and time.time() - t0 < max_s:
+        time.sleep(2)
 
 
 def fmt_bytes(n) -> str:
@@ -105,7 +117,7 @@ def fmt_bytes(n) -> str:
 
 def print_table(results: list[dict]) -> None:
     base = next((r for r in results if r["backend"] == "mps"), None)
-    hdr = f"{'backend':<16}{'ms/step':>10}{'p10-p90':>16}{'tok/s':>10}{'vs mps':>8}{'gpu mem':>10}{'rss':>10}{'loss':>8}"
+    hdr = f"{'backend':<16}{'ms/step':>10}{'p10-p90':>16}{'tok/s':>10}{'vs mps':>8}{'gpu mem':>10}{'rss':>10}{'loss':>8}{'cool':>7}"
     print(hdr)
     print("-" * len(hdr))
     for r in results:
@@ -116,7 +128,7 @@ def print_table(results: list[dict]) -> None:
         spread = f"{r['ms_p10']:.1f}-{r['ms_p90']:.1f}"
         print(
             f"{r['backend']:<16}{r['ms_median']:>10.1f}{spread:>16}{r['tokens_per_s']:>10,.0f}{speed:>8}"
-            f"{fmt_bytes(r.get('peak_gpu_bytes')):>10}{fmt_bytes(r['peak_rss_bytes']):>10}{r['loss_last10_mean']:>8.3f}"
+            f"{fmt_bytes(r.get('peak_gpu_bytes')):>10}{fmt_bytes(r['peak_rss_bytes']):>10}{r['loss_last10_mean']:>8.3f}{r['nominal_share']:>7.0%}"
         )
 
 
@@ -124,11 +136,13 @@ def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--backends", nargs="+", default=BACKENDS, choices=BACKENDS + EXTRA_BACKENDS)
     p.add_argument("--preset", default="small", choices=list(PRESETS))
-    p.add_argument("--steps", type=int, default=100, help="steps per backend (GPU backends)")
-    p.add_argument("--cpu-steps", type=int, default=30, help="steps for the CPU backend, which is much slower")
+    p.add_argument("--steps", type=int, default=50, help="steps per backend (GPU backends)")
+    p.add_argument("--cpu-steps", type=int, default=20, help="steps for the CPU backend, which is much slower")
     p.add_argument("--warmup", type=int, default=10, help="steps excluded from timing")
     p.add_argument("--batch-size", type=int)
     p.add_argument("--block-size", type=int)
+    p.add_argument("--cooldown", type=float, default=30,
+                   help="before each backend, wait up to this many seconds for the thermal state to return to nominal")
     p.add_argument("--out", type=Path, help="where to save the JSON results (default: runs/bench-<time>.json)")
     p.add_argument("--worker", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
@@ -156,7 +170,8 @@ def main(argv=None) -> None:
             cmd += ["--batch-size", str(args.batch_size)]
         if args.block_size:
             cmd += ["--block-size", str(args.block_size)]
-        print(f"running {backend} ({steps} steps)", flush=True)
+        wait_cool(args.cooldown)
+        print(f"running {backend} ({steps} steps, thermal state {thermal_name()})", flush=True)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
         if proc.returncode != 0:
             results.append({"backend": backend, "error": f"exit code {proc.returncode}"})
