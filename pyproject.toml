@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cudintosh"
+version = "0.0.1"
+description = "Faster training of small PyTorch models on Apple Silicon Macs, with Metal kernels"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.6", "numpy"]
+
+[project.optional-dependencies]
+mlx = ["mlx"]
+
+[tool.setuptools.packages.find]
+include = ["cudintosh*"]
