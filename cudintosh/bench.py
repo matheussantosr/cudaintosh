@@ -21,7 +21,8 @@ from cudintosh.config import PRESETS, preset
 from cudintosh.thermal import thermal_name, thermal_state
 
 BACKENDS = ["mps", "cpu", "mlx"]
-EXTRA_BACKENDS = ["mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu"]
+# "cudintosh" is PyTorch on mps with every cudintosh kernel switched on (today: Metal GELU and fused softmax).
+EXTRA_BACKENDS = ["cudintosh", "mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu", "mps-fused-softmax"]
 RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
 
 
@@ -52,11 +53,13 @@ def run_worker(backend: str, args) -> dict:
     else:
         device = "cpu" if backend == "cpu" else "mps"
         act_factory = None
-        if backend == "mps-metal-gelu":
+        if backend in ("mps-metal-gelu", "cudintosh"):
             from cudintosh.kernels import MetalGELU
 
             act_factory = MetalGELU
-        gen = train.train_torch(cfg, ds, args.steps, device=device, sdpa=backend == "mps-sdpa", act_factory=act_factory)
+        fused = backend in ("mps-fused-softmax", "cudintosh")
+        gen = train.train_torch(cfg, ds, args.steps, device=device, sdpa=backend == "mps-sdpa",
+                                act_factory=act_factory, fused_softmax=fused)
 
     records = []
     params = None
@@ -76,7 +79,7 @@ def run_worker(backend: str, args) -> dict:
         import mlx.core as mx
 
         mem = {"peak_gpu_bytes": mx.get_peak_memory(), "gpu_mem_kind": "mx.get_peak_memory (true peak)"}
-    elif backend.startswith("mps"):
+    elif backend != "cpu":
         import torch
 
         mem = {

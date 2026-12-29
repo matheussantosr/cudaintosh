@@ -1,7 +1,8 @@
 """A small character-level GPT in PyTorch, in the spirit of Karpathy's "Let's build GPT".
 
 Attention is written out by hand (q @ k^T, causal mask, softmax, @ v) so the profiler shows each piece; pass
-sdpa=True to use F.scaled_dot_product_attention instead.
+sdpa=True to use F.scaled_dot_product_attention instead, or fused_softmax=True to replace scale + mask + softmax with
+cudintosh's Metal kernel.
 """
 
 from __future__ import annotations
@@ -16,10 +17,11 @@ from cudintosh.config import GPTConfig
 
 
 class CausalSelfAttention(nn.Module):
-    def __init__(self, cfg: GPTConfig, sdpa: bool = False):
+    def __init__(self, cfg: GPTConfig, sdpa: bool = False, fused_softmax: bool = False):
         super().__init__()
         self.n_head = cfg.n_head
         self.sdpa = sdpa
+        self.fused_softmax = fused_softmax
         self.qkv = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
         self.proj = nn.Linear(cfg.n_embd, cfg.n_embd)
         mask = torch.tril(torch.ones(cfg.block_size, cfg.block_size, dtype=torch.bool))
@@ -33,6 +35,10 @@ class CausalSelfAttention(nn.Module):
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         if self.sdpa:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        elif self.fused_softmax:
+            from cudintosh.kernels.softmax import causal_softmax
+
+            y = causal_softmax(q @ k.transpose(-2, -1), 1.0 / math.sqrt(k.size(-1))) @ v
         else:
             att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
             att = att.masked_fill(~self.mask[:T, :T], float("-inf"))
@@ -54,10 +60,10 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, cfg: GPTConfig, sdpa: bool = False, act: nn.Module | None = None):
+    def __init__(self, cfg: GPTConfig, sdpa: bool = False, act: nn.Module | None = None, fused_softmax: bool = False):
         super().__init__()
         self.ln1 = nn.LayerNorm(cfg.n_embd)
-        self.attn = CausalSelfAttention(cfg, sdpa)
+        self.attn = CausalSelfAttention(cfg, sdpa, fused_softmax)
         self.ln2 = nn.LayerNorm(cfg.n_embd)
         self.mlp = MLP(cfg, act)
 
@@ -67,13 +73,13 @@ class Block(nn.Module):
 
 
 class GPT(nn.Module):
-    def __init__(self, cfg: GPTConfig, sdpa: bool = False, act_factory=None):
+    def __init__(self, cfg: GPTConfig, sdpa: bool = False, act_factory=None, fused_softmax: bool = False):
         super().__init__()
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.n_embd)
         self.pos_emb = nn.Embedding(cfg.block_size, cfg.n_embd)
         self.blocks = nn.ModuleList(
-            Block(cfg, sdpa, act_factory() if act_factory else None) for _ in range(cfg.n_layer)
+            Block(cfg, sdpa, act_factory() if act_factory else None, fused_softmax) for _ in range(cfg.n_layer)
         )
         self.ln_f = nn.LayerNorm(cfg.n_embd)
         self.head = nn.Linear(cfg.n_embd, cfg.vocab_size)
