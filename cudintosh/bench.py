@@ -21,7 +21,7 @@ from cudintosh.config import PRESETS, preset
 from cudintosh.thermal import thermal_name, thermal_state
 
 BACKENDS = ["mps", "cpu", "mlx"]
-EXTRA_BACKENDS = ["mps-sdpa", "mlx-sdpa", "mlx-compiled"]
+EXTRA_BACKENDS = ["mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu"]
 RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
 
 
