@@ -1,0 +1,86 @@
+{
+ "machine": {
+  "python": "3.12.13",
+  "macos": "26.3",
+  "chip": "Apple M2",
+  "ram_gb": 16,
+  "torch": "2.16.0",
+  "mlx": "0.33.0",
+  "numpy": "2.6.0"
+ },
+ "date": "2026-12-29",
+ "dtype": "float32",
+ "op": "scale + causal mask + softmax, forward + backward; attention: SDPA vs causal_attention",
+ "rows": [
+  {
+   "shape": [
+    64,
+    6,
+    128,
+    128
+   ],
+   "context": 128,
+   "torch_ms": 4.7969719938312965,
+   "cudintosh_ms": 1.4775416736180584,
+   "sdpa_ms": 7.681736004694055,
+   "attention_ms": 5.445263668661937,
+   "thermal": "fair"
+  },
+  {
+   "shape": [
+    32,
+    6,
+    256,
+    256
+   ],
+   "context": 256,
+   "torch_ms": 9.410187500179745,
+   "cudintosh_ms": 2.9053335019852966,
+   "sdpa_ms": 13.055978997726925,
+   "attention_ms": 9.248437490896322,
+   "thermal": "fair"
+  },
+  {
+   "shape": [
+    16,
+    6,
+    512,
+    512
+   ],
+   "context": 512,
+   "torch_ms": 19.0941040054895,
+   "cudintosh_ms": 4.623896005796269,
+   "sdpa_ms": 23.695770985796116,
+   "attention_ms": 16.53629149950575,
+   "thermal": "fair"
+  },
+  {
+   "shape": [
+    8,
+    6,
+    1024,
+    1024
+   ],
+   "context": 1024,
+   "torch_ms": 41.78358351055067,
+   "cudintosh_ms": 10.418978999950923,
+   "sdpa_ms": 55.508249992271885,
+   "attention_ms": 39.93114549666643,
+   "thermal": "fair"
+  },
+  {
+   "shape": [
+    4,
+    6,
+    2048,
+    2048
+   ],
+   "context": 2048,
+   "torch_ms": 252.3387085093418,
+   "cudintosh_ms": 71.35899999411777,
+   "sdpa_ms": 363.47302100330126,
+   "attention_ms": 249.29985399649013,
+   "thermal": "fair"
+  }
+ ]
+}
