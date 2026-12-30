@@ -1,0 +1,92 @@
+# Contributing to cudintosh
+
+Thanks for helping! There are two easy ways in, and neither needs you to write Metal:
+
+- **Run the benchmark on your Mac and post the numbers** (see [below](#submitting-benchmark-numbers)). Every chip we
+  hear from makes the results more useful.
+- **Try `cudintosh.optimize` on your own model** and open an issue with what `cudintosh.report(model)` says, especially
+  if it found nothing. Real models are how the pattern matcher gets better.
+
+## Setup
+
+You need an Apple Silicon Mac (M1 or newer) and Python 3.10+.
+
+```sh
+git clone https://github.com/matheussantosr/cudintosh && cd cudintosh
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[mlx,dev]"
+```
+
+## Running the tests
+
+```sh
+python -m pytest tests
+```
+
+The tests compare every kernel with the PyTorch code it replaces, forward and backward, in float32, float16 and
+bfloat16, on odd shapes as well as the benchmark's. They need the GPU: on a machine without mps (including GitHub's
+hosted runners, which are virtual machines) the kernel tests are skipped, so run them on a real Mac before opening a
+pull request that touches a kernel.
+
+## How the code is laid out
+
+| path | what it is |
+|---|---|
+| `cudintosh/kernels/` | the Metal kernels. `gelu.py` is the simplest one; read it first. `metal.py` has the shared helpers. |
+| `cudintosh/ops.py` | public ops: the kernel on mps, plain PyTorch everywhere else |
+| `cudintosh/rewrite.py` | `cudintosh.optimize`: finds patterns in a model's graph and swaps in the ops |
+| `cudintosh/bench.py` | full training-step benchmark, one process per backend, with cool-down and thermal tracking |
+| `cudintosh/opbench.py` | one kernel against the PyTorch ops it replaces |
+| `cudintosh/profile.py` | where the GPU time of an mps training step goes, per aten op |
+| `cudintosh/plots.py` | the README charts, as SVG, from the benchmark JSON in `docs/data/` |
+| `cudintosh/dashboard/` | the live browser dashboard (standard library server + one HTML file) |
+| `cudintosh/models/` | the same small GPT in PyTorch and in MLX |
+
+## Adding a kernel
+
+1. **Profile first.** `python -m cudintosh.profile` shows which ops take the GPU time. A kernel is worth writing when
+   it removes passes over memory (fusing several ops) or does less work; an elementwise op on its own runs at
+   memory speed already (see the GELU numbers in the README).
+2. **Write the kernel** in `cudintosh/kernels/<name>.py`, following `softmax.py`: the Metal source as a string, a
+   template instantiated for `float`, `half` and `bfloat`, compiled with `compile_library(SOURCE)`, and a
+   `torch.autograd.Function` with forward and backward. Do the math in `float` inside the kernel. Comment the thread
+   layout: which thread handles which elements, and how threads combine their results.
+3. **Write a reference** in plain PyTorch next to it and **test against it** in `tests/test_<name>.py`: forward and
+   backward, float32 with tight tolerances, float16 and bfloat16 with loose ones, and awkward shapes (size 1, sizes
+   that are not multiples of 32, the largest shape you care about).
+4. **Expose it** in `cudintosh/ops.py`, with the PyTorch fallback for tensors that are not on mps.
+5. **Time it** with a case in `cudintosh/opbench.py`, and then in a real training step with `python -m cudintosh.bench`.
+   An op that is faster on its own does not always make the step faster.
+6. **Optionally, teach `optimize` to find it**: add a rewrite in `cudintosh/rewrite.py` and a test in
+   `tests/test_optimize.py` that checks both a model it should change and one it should leave alone. The rewritten
+   call must re-check its inputs at run time and fall back to the original computation when they do not fit.
+
+## Measuring without fooling yourself
+
+- End every timed step with `torch.mps.synchronize()` (or `.item()`); the GPU runs asynchronously.
+- Skip the first steps (shader compilation, allocation) and report the median with its p10 to p90 range.
+- Fanless Macs slow down when they get hot. The bench records the macOS thermal state per step and waits for the
+  machine to cool between backends; if a row's p10 to p90 range is wide, run it again.
+- Close GPU-heavy apps. A browser tab with video or WebGL can make the GPU several times slower for everyone.
+- Report numbers with their conditions: Mac model, chip, memory, macOS, Python, PyTorch, MLX, dtype and date.
+
+## Submitting benchmark numbers
+
+1. Plug in the power adapter and close other heavy apps.
+2. Run:
+
+   ```sh
+   python -m cudintosh.bench --backends mps cudintosh mlx mlx-compiled mps-sdpa cpu --cooldown 60
+   ```
+
+3. Open a [benchmark result issue](https://github.com/matheussantosr/cudintosh/issues/new?template=benchmark_result.yml),
+   paste the whole output and attach the JSON file it saved in `runs/`.
+
+## Pull requests
+
+- Keep them small and about one thing.
+- Run `python -m pytest tests` on a Mac.
+- If a change claims a speedup, include the command and the before/after output with the conditions above.
+- Do not change behaviour without a test that shows the new behaviour.
+
+By contributing you agree that your contributions are licensed under the [MIT License](LICENSE).
