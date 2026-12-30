@@ -2,8 +2,12 @@
 
     python -m cudaintosh.bench                      # all backends, "small" preset
     python -m cudaintosh.bench --backends mps mlx --steps 200
+    python -m cudaintosh.bench --backends mlx --out runs/mlx.json     # one backend at a time, when the Mac is cool
+    python -m cudaintosh.bench --merge runs/mps.json runs/mlx.json --out docs/data/bench.json
 
-Each backend runs in its own process so memory numbers do not leak from one run into the next.
+Each backend runs in its own process so memory numbers do not leak from one run into the next. A fanless Mac slows
+down after two or three backends in a row, so for numbers you want to publish, run one backend per command with a
+pause in between and merge the files: the merged file keeps each result's own date and thermal record.
 """
 
 from __future__ import annotations
@@ -18,17 +22,22 @@ import time
 from pathlib import Path
 
 from cudaintosh.config import PRESETS, preset
-from cudaintosh.thermal import thermal_name, thermal_state
+from cudaintosh.thermal import STATES, thermal_name, thermal_state
 
 BACKENDS = ["mps", "cpu", "mlx"]
 # PyTorch backends that go through cudaintosh.optimize, and the options they pass to it. "cudaintosh" is the plain
-# PyTorch model with every pattern switched on; the other two switch on one pattern at a time.
+# PyTorch model with every pattern switched on and cudaintosh.AdamW; "cudaintosh-model" is the same model with
+# PyTorch's default AdamW, to show what the model kernels alone give; the last two switch on one pattern at a time.
 CUDAINTOSH_BACKENDS = {
     "cudaintosh": {},
+    "cudaintosh-model": {},
     "mps-metal-gelu": {"attention": False},
     "mps-fused-softmax": {"gelu": False},
 }
-EXTRA_BACKENDS = ["cudaintosh", "mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu", "mps-fused-softmax"]
+# The optimizer each PyTorch backend uses (default: torch.optim.AdamW with its default implementation).
+OPTIMIZERS = {"cudaintosh": "cudaintosh", "mps-fused-adam": "torch-fused"}
+EXTRA_BACKENDS = ["cudaintosh", "cudaintosh-model", "mps-fused-adam", "mps-sdpa", "mlx-sdpa", "mlx-compiled",
+                  "mps-metal-gelu", "mps-fused-softmax"]
 RUNS_DIR = Path("runs")  # relative to where you run the bench, so the JSON is easy to find
 
 
@@ -44,7 +53,7 @@ def versions() -> dict:
         out["ram_gb"] = round(int(_sysctl("hw.memsize")) / 2**30)
     except Exception:
         pass
-    for mod in ("torch", "mlx.core", "numpy"):
+    for mod in ("torch", "mlx.core", "numpy", "transformers"):
         try:
             out[mod.split(".")[0]] = __import__(mod, fromlist=["__version__"]).__version__
         except Exception:
@@ -62,7 +71,8 @@ def run_worker(backend: str, args) -> dict:
     else:
         device = "cpu" if backend == "cpu" else "mps"
         gen = train.train_torch(cfg, ds, args.steps, device=device, sdpa=backend == "mps-sdpa",
-                                cudaintosh=CUDAINTOSH_BACKENDS.get(backend))
+                                cudaintosh=CUDAINTOSH_BACKENDS.get(backend),
+                                optimizer=OPTIMIZERS.get(backend, "torch"))
 
     records = []
     params = None
@@ -108,6 +118,47 @@ def run_worker(backend: str, args) -> dict:
     }
 
 
+def run_lockstep(backends: list[str], args) -> list[dict]:
+    """PyTorch backends in one process, one step each in turn (order flipped every step), so they share conditions.
+
+    Time only: the models live in the same process, so their memory numbers would mix and are not reported. Each
+    backend gets `speedup_vs_<first>`, the median over neighbouring step pairs of first-backend ms / this backend's ms.
+    """
+    import numpy as np
+
+    from cudaintosh import data, train
+
+    ds = data.load()
+    cfg = preset(args.preset, vocab_size=ds.vocab_size, batch_size=args.batch_size, block_size=args.block_size)
+    gens = {b: train.train_torch(cfg, ds, args.steps, sdpa=b == "mps-sdpa", cudaintosh=CUDAINTOSH_BACKENDS.get(b),
+                                 optimizer=OPTIMIZERS.get(b, "torch")) for b in backends}
+    params = {b: next(g)["params"] for b, g in gens.items()}
+    records: dict[str, list] = {b: [] for b in backends}
+    for step in range(args.steps):
+        for b in (backends if step % 2 == 0 else list(reversed(backends))):
+            r = next(gens[b])
+            r["thermal"] = thermal_state()
+            records[b].append(r)
+    results = []
+    for b in backends:
+        recs = records[b]
+        summary = train.summarize(recs, args.warmup, cfg.batch_size * cfg.block_size)
+        results.append({"backend": b, "config": cfg.as_dict(), "params": params[b],
+                        "tokens_per_step": cfg.batch_size * cfg.block_size, **summary, "peak_rss_bytes": 0,
+                        "nominal_share": sum(r["thermal"] == 0 for r in recs[args.warmup:])
+                        / max(1, len(recs) - args.warmup),
+                        "losses": [r["loss"] for r in recs], "ms": [r["ms"] for r in recs],
+                        "thermal": [r["thermal"] for r in recs], "lockstep": True})
+    base = results[0]
+    for r in results[1:]:
+        pairs = [x / y for x, y in zip(base["ms"][args.warmup:], r["ms"][args.warmup:])]
+        r["speedup_vs_" + base["backend"]] = float(np.median(pairs))
+        r["pair_speedups"] = pairs
+        print(f"{r['backend']}: {np.median(pairs):.3f}x vs {base['backend']} (median of {len(pairs)} step pairs, "
+              f"p10 {np.percentile(pairs, 10):.3f}x, p90 {np.percentile(pairs, 90):.3f}x)")
+    return results
+
+
 def wait_cool(max_s: float) -> None:
     t0 = time.time()
     if thermal_state() > 0 and max_s > 0:
@@ -141,6 +192,28 @@ def print_table(results: list[dict]) -> None:
         )
 
 
+def merge(files: list[Path], out: Path) -> None:
+    """Merge bench result files into one. The same backend in two files is an error: pick one run."""
+    data = [json.loads(f.read_text()) for f in files]
+    presets = {d["preset"] for d in data}
+    if len(presets) != 1:
+        raise SystemExit(f"cannot merge results of different presets: {sorted(presets)}")
+    results, seen = [], {}
+    for f, d in zip(files, data):
+        for r in d["results"]:
+            if r["backend"] in seen:
+                raise SystemExit(f"{r['backend']} is in both {seen[r['backend']]} and {f}")
+            seen[r["backend"]] = f
+            r.setdefault("date", d["date"])
+            results.append(r)
+    merged = {"machine": data[0]["machine"], "date": max(d["date"] for d in data), "preset": data[0]["preset"],
+              "merged_from": [str(f) for f in files], "results": results}
+    print_table(results)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(merged, indent=1))
+    print(f"\nsaved {out}")
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--backends", nargs="+", default=BACKENDS, choices=BACKENDS + EXTRA_BACKENDS)
@@ -153,11 +226,18 @@ def main(argv=None) -> None:
     p.add_argument("--cooldown", type=float, default=30,
                    help="before each backend, wait up to this many seconds for the thermal state to return to nominal")
     p.add_argument("--out", type=Path, help="where to save the JSON results (default: runs/bench-<time>.json)")
+    p.add_argument("--merge", nargs="+", type=Path, metavar="FILE",
+                   help="instead of running, merge result files (one backend each, say) into --out")
+    p.add_argument("--lockstep", action="store_true",
+                   help="PyTorch backends only: run them in one process, one step each in turn (time only, no memory)")
     p.add_argument("--worker", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
 
     if args.worker:
         print(json.dumps(run_worker(args.worker, args)))
+        return
+    if args.merge:
+        merge(args.merge, args.out or RUNS_DIR / f"bench-merged-{time.strftime('%Y%m%d-%H%M%S')}.json")
         return
 
     from cudaintosh.data import download
@@ -171,7 +251,13 @@ def main(argv=None) -> None:
           f"block {cfg.block_size}, batch {cfg.batch_size}\n")
 
     results = []
-    for backend in args.backends:
+    if args.lockstep:
+        wait_cool(args.cooldown)
+        print(f"lockstep: {', '.join(args.backends)} ({args.steps} steps each, thermal state {thermal_name()})")
+        results = run_lockstep(args.backends, args)
+        for r in results:
+            r["date"] = time.strftime("%Y-%m-%d %H:%M")
+    for backend in ([] if args.lockstep else args.backends):
         steps = args.cpu_steps if backend == "cpu" else args.steps
         cmd = [sys.executable, "-m", "cudaintosh.bench", "--worker", backend, "--preset", args.preset,
                "--steps", str(steps), "--warmup", str(min(args.warmup, steps // 2))]
@@ -180,19 +266,23 @@ def main(argv=None) -> None:
         if args.block_size:
             cmd += ["--block-size", str(args.block_size)]
         wait_cool(args.cooldown)
-        print(f"running {backend} ({steps} steps, thermal state {thermal_name()})", flush=True)
+        state_before = thermal_name()
+        print(f"running {backend} ({steps} steps, thermal state {state_before})", flush=True)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
         if proc.returncode != 0:
             results.append({"backend": backend, "error": f"exit code {proc.returncode}"})
             continue
-        results.append(json.loads(proc.stdout.strip().splitlines()[-1]))
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        result["date"] = time.strftime("%Y-%m-%d %H:%M")
+        result["thermal_before"] = state_before
+        results.append(result)
 
     print()
     print_table(results)
     out = args.out or RUNS_DIR / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"machine": info, "date": time.strftime("%Y-%m-%d"), "preset": args.preset,
-                               "results": results}, indent=1))
+                               "thermal_levels": STATES, "results": results}, indent=1))
     print(f"\nsaved {out}")
 
 

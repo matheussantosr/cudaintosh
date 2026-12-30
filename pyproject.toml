@@ -5,14 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cudaintosh"
 version = "0.1.0"
-description = "Metal kernels that make PyTorch training faster on Apple Silicon Macs. CUDA for the Macintosh, sort of."
+description = "Metal kernels for training PyTorch models on Apple Silicon Macs: blocked (flash-style) attention for longer context. CUDA for the Macintosh, sort of."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Matheus Rodrigues" }]
 requires-python = ">=3.10"
 dependencies = ["torch>=2.6", "numpy"]
-keywords = ["pytorch", "apple-silicon", "metal", "mps", "mac", "gpu", "kernels", "training", "mlx"]
+keywords = ["pytorch", "apple-silicon", "metal", "mps", "mac", "gpu", "kernels", "training", "mlx", "flash-attention",
+            "transformers", "long-context"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -28,6 +29,7 @@ classifiers = [
 
 [project.optional-dependencies]
 mlx = ["mlx"]
+hf = ["transformers>=5"]
 dev = ["pytest"]
 
 [project.urls]

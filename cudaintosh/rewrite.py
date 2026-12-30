@@ -11,7 +11,8 @@ Patterns it rewrites, on mps tensors in float32, float16 or bfloat16:
          att = (q @ k.transpose(-2, -1)) * scale        # or / sqrt(d), or no scale
          att = att.masked_fill(mask, float("-inf"))     # mask built from a buffer such as self.bias[:, :, :T, :T] == 0
          att = F.softmax(att, dim=-1)                   # or torch.softmax / att.softmax
-  2. F.scaled_dot_product_attention(q, k, v, is_causal=True) with no attn_mask and no dropout.
+  2. F.scaled_dot_product_attention(q, k, v, is_causal=True) with no attn_mask and no dropout: blocked attention
+     kernels that never store the T x T matrix (cudaintosh/kernels/flash_attention.py).
   3. GELU: nn.GELU() modules and F.gelu calls with approximate="none" (same speed as PyTorch; see the README).
 
 Every rewrite is checked again when it runs: if the tensors are not on mps, the dtype is not supported, the shapes do
@@ -36,11 +37,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cudaintosh import ops
+from cudaintosh.kernels.flash_attention import flash_attention, why_unsupported
 from cudaintosh.kernels.metal import supported
 from cudaintosh.kernels.softmax import causal_mask
 
 ATTENTION_SOFTMAX = "scale + causal mask + softmax -> fused Metal kernel"
-SDPA = "scaled_dot_product_attention(is_causal=True) -> fused Metal softmax"
+SDPA = "scaled_dot_product_attention(is_causal=True) -> blocked Metal attention"
 GELU = "GELU -> Metal GELU"
 
 
@@ -51,21 +53,40 @@ class Report:
     status: str = "waiting for the first forward pass"
     replaced: Counter = field(default_factory=Counter)  # (pattern, module path) -> times seen
     skipped: list[str] = field(default_factory=list)  # near misses, with the reason
+    notes: list[str] = field(default_factory=list)  # things to know (transformers models)
+    fallbacks: Counter = field(default_factory=Counter)  # reason -> calls that ran plain PyTorch at run time
+    previous_attn_implementation: str | None = None  # transformers models: what to switch back to
 
     def __str__(self) -> str:
         lines = [f"cudaintosh: {self.status}"]
         by_pattern = Counter()
-        for pattern, _ in self.replaced:
+        for pattern, where in self.replaced:
             by_pattern[pattern] += 1
         for pattern, n in by_pattern.items():
-            lines.append(f"  replaced {n} x {pattern}")
+            wheres = [w for p, w in self.replaced if p == pattern]
+            if len(wheres) == 1 and " " in wheres[0]:  # a summary such as "30 layers", not a module path
+                lines.append(f"  replaced {pattern} in {wheres[0]}")
+            else:
+                lines.append(f"  replaced {n} x {pattern}")
         for reason in dict.fromkeys(self.skipped):  # unique, in order
             lines.append(f"  not replaced: {reason}")
+        for note in dict.fromkeys(self.notes):
+            lines.append(f"  note: {note}")
+        for reason, n in self.fallbacks.items():
+            lines.append(f"  fell back to PyTorch {n} x: {reason}")
         return "\n".join(lines)
 
 
-def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, verbose: bool = True) -> nn.Module:
+def optimize(model: nn.Module, *, attention: bool | str = "auto", gelu: bool = True, verbose: bool = True,
+             **hf_parts: bool) -> nn.Module:
     """Use cudaintosh's Metal kernels inside `model` wherever a supported pattern is found. Returns the same model.
+
+    A Hugging Face transformers model is switched right away (see cudaintosh.hf): the blocked attention kernels,
+    the fused linear cross-entropy for the loss, and fused RMSNorm, SwiGLU and RoPE where the architecture has them.
+    Extra keyword arguments `loss`, `norm`, `mlp` and `rope` (all True by default) turn those parts off one by one.
+    With attention="auto" (the default) models with head dim 128 keep PyTorch's SDPA, which is as fast there; pass
+    attention=True to use the kernels anyway. For other models "auto" means True.
+    Any other model is handled as below.
 
     The model is changed in place and its parameters, buffers and state_dict are untouched. Move it to the GPU
     (`model.to("mps")`) before the first forward pass: that is when the patterns are looked for. Set `attention` or
@@ -73,6 +94,13 @@ def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, ver
     """
     if not isinstance(model, nn.Module):
         raise TypeError(f"cudaintosh.optimize expects an nn.Module, got {type(model).__name__}")
+    from cudaintosh import hf
+
+    if hf.is_transformers_model(model):
+        # Hugging Face models get their attention switched through transformers' own extension point instead.
+        return hf.optimize(model, verbose=verbose, attention=attention, **hf_parts)
+    if hf_parts:
+        raise TypeError(f"{', '.join(hf_parts)}: only for Hugging Face transformers models")
     if "forward" in model.__dict__ and hasattr(model, "_cudaintosh"):
         return model  # already optimized and active
 
@@ -133,13 +161,21 @@ def fused_attention_softmax(scores, scale_op, scale_value, fill_mask, mask_sourc
 
 
 def fused_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
-    """Replaces F.scaled_dot_product_attention; only the causal, unmasked, no-dropout, Tq == Tk case is fused."""
+    """Replaces F.scaled_dot_product_attention; only the causal, unmasked, no-dropout, Tq == Tk case is changed.
+
+    That case runs the blocked attention kernels (no T x T matrix, forward or backward) when the head dim is one they
+    are compiled for, and the fused softmax between two matmuls otherwise.
+    """
+    if (is_causal and attn_mask is None and dropout_p == 0.0 and q.dim() == 4 and k.dim() == 4
+            and q.size(-2) == k.size(-2) and (enable_gqa or q.size(1) == k.size(1))
+            and why_unsupported(q, k, v) is None):
+        # PyTorch's is_causal aligns the mask to the top-left corner, cudaintosh's to the bottom-right; with Tq == Tk
+        # (checked above) they are the same mask.
+        return flash_attention(q, k, v, causal=True, scale=scale)
     if (is_causal and attn_mask is None and dropout_p == 0.0 and not enable_gqa
             and supported(q) and q.dim() >= 2 and q.dtype == k.dtype == v.dtype
             and k.device == q.device and v.device == q.device
             and q.shape[:-1] == k.shape[:-1] and k.shape[:-1] == v.shape[:-1]):
-        # PyTorch's is_causal aligns the mask to the top-left corner, cudaintosh's to the bottom-right; with Tq == Tk
-        # (checked above through the shapes) they are the same mask.
         return ops.causal_attention(q, k, v, scale)
     return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal,
                                           scale=scale, enable_gqa=enable_gqa)

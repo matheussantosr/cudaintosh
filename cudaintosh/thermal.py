@@ -1,7 +1,18 @@
-"""macOS thermal state (NSProcessInfo.thermalState), read through the Objective-C runtime with ctypes.
+"""macOS thermal pressure, read so that it is current in every process.
 
 A fanless Mac (MacBook Air) slows its GPU down under sustained load, which can change the time per step by several
 times within one run. Benchmarks record this so a slow run can be told apart from a slow kernel.
+
+The level comes from the system notification "com.apple.system.thermalpressurelevel" (libnotify, the source behind
+OSThermalNotification), read with notify_get_state on every call: 0 nominal, 1 moderate, 2 heavy, 3 trapping,
+4 sleeping. It is the same value in every process at the same moment.
+
+Why not NSProcessInfo.thermalState, which earlier versions used: in a process that never runs a Cocoa run loop
+(any plain Python script) it is read once and then never updated. A benchmark parent that ran for minutes kept
+reporting "nominal" while a freshly started child process, and the system, already said otherwise; that is why
+children sometimes recorded "fair" from their first step right after the parent printed "nominal". Measured on an
+M2 Air under load: the long-lived process read nominal for 5 minutes while new processes read fair and the
+notification said moderate, then heavy. NSProcessInfo's "fair" roughly corresponds to "moderate" here.
 """
 
 from __future__ import annotations
@@ -9,30 +20,31 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 
-STATES = ["nominal", "fair", "serious", "critical"]
+STATES = ["nominal", "moderate", "heavy", "trapping", "sleeping"]
+NOTIFY_NAME = b"com.apple.system.thermalpressurelevel"
 
-_get = None
+_libc = None
+_token = None
 
 
-def _init():
-    global _get
-    objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
-    ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
-    objc.objc_getClass.restype = ctypes.c_void_p
-    objc.sel_registerName.restype = ctypes.c_void_p
-    send_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-    send_long = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-    info = send_ptr(objc.objc_getClass(b"NSProcessInfo"), objc.sel_registerName(b"processInfo"))
-    sel = objc.sel_registerName(b"thermalState")
-    _get = lambda: int(send_long(info, sel))  # noqa: E731
+def _init() -> None:
+    global _libc, _token
+    libc = ctypes.CDLL(ctypes.util.find_library("System") or "/usr/lib/libSystem.dylib")
+    token = ctypes.c_int()
+    if libc.notify_register_check(NOTIFY_NAME, ctypes.byref(token)) != 0:
+        raise OSError("notify_register_check failed")
+    _libc, _token = libc, token
 
 
 def thermal_state() -> int:
-    """0 nominal, 1 fair, 2 serious, 3 critical; -1 if it cannot be read."""
+    """0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping; -1 if it cannot be read."""
     try:
-        if _get is None:
+        if _token is None:
             _init()
-        return _get()
+        state = ctypes.c_uint64()
+        if _libc.notify_get_state(_token, ctypes.byref(state)) != 0:
+            return -1
+        return int(state.value)
     except Exception:
         return -1
 

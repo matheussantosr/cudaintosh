@@ -1,0 +1,97 @@
+{
+ "machine": {
+  "python": "3.12.13",
+  "macos": "26.3",
+  "chip": "Apple M2",
+  "ram_gb": 16,
+  "torch": "2.16.0",
+  "mlx": "0.33.0",
+  "numpy": "2.6.0",
+  "transformers": "5.27.1"
+ },
+ "date": "2026-12-30",
+ "dtype": "float32",
+ "op": "RMSNorm, SwiGLU, RoPE forward + backward; AdamW step (SmolLM2-135M sizes)",
+ "rows": [
+  {
+   "op": "RMSNorm",
+   "shape": [
+    1024,
+    576
+   ],
+   "torch_ms": 0.6537824997212738,
+   "cudaintosh_ms": 0.17012584023177624,
+   "thermal": "moderate"
+  },
+  {
+   "op": "SwiGLU",
+   "shape": [
+    1024,
+    1536
+   ],
+   "torch_ms": 1.0134208196541294,
+   "cudaintosh_ms": 0.5971800000406802,
+   "thermal": "moderate"
+  },
+  {
+   "op": "RoPE (q: 9 heads, k: 3 heads)",
+   "shape": [
+    1,
+    1024,
+    64
+   ],
+   "torch_ms": 0.7978708401788026,
+   "cudaintosh_ms": 0.18893331987783313,
+   "thermal": "moderate"
+  },
+  {
+   "op": "RMSNorm",
+   "shape": [
+    4096,
+    576
+   ],
+   "torch_ms": 3.007773340214044,
+   "cudaintosh_ms": 0.8142583398148417,
+   "thermal": "moderate"
+  },
+  {
+   "op": "SwiGLU",
+   "shape": [
+    4096,
+    1536
+   ],
+   "torch_ms": 3.954360840143636,
+   "cudaintosh_ms": 2.278002499951981,
+   "thermal": "moderate"
+  },
+  {
+   "op": "RoPE (q: 9 heads, k: 3 heads)",
+   "shape": [
+    1,
+    4096,
+    64
+   ],
+   "torch_ms": 3.9896233397303145,
+   "cudaintosh_ms": 0.7229999999981374,
+   "thermal": "moderate"
+  },
+  {
+   "op": "AdamW step vs torch default",
+   "shape": [
+    134515008
+   ],
+   "torch_ms": 105.02690839930438,
+   "cudaintosh_ms": 44.94544159970246,
+   "thermal": "moderate"
+  },
+  {
+   "op": "AdamW step vs torch fused=True",
+   "shape": [
+    134515008
+   ],
+   "torch_ms": 61.97760819923133,
+   "cudaintosh_ms": 44.94750819867477,
+   "thermal": "moderate"
+  }
+ ]
+}
