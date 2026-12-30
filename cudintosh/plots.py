@@ -121,7 +121,7 @@ def sweep_chart(data: dict, theme: str) -> str:
     """Speedup of the fused softmax over PyTorch at each context length: vertical bars with a 1x baseline."""
     c = THEMES[theme]
     rows = data["rows"]
-    width, left, top, plot_h, bottom = 760, 46, 84, 230, 70
+    width, left, top, plot_h, bottom = 760, 46, 84, 230, 56
     height = top + plot_h + bottom
     speedups = [r["torch_ms"] / r["cudintosh_ms"] for r in rows]
     vmax = max(5.0, max(speedups) * 1.15)
@@ -148,9 +148,7 @@ def sweep_chart(data: dict, theme: str) -> str:
         body.append(_bar_v(cx - bar_w / 2, y, bar_w, top + plot_h - y, c["accent"]))
         body.append(_text(cx, y - 8, f"{s:.1f}x", c["text"], 14, "middle", 600))
         body.append(_text(cx, top + plot_h + 20, f"T = {r['context']}", c["text"], 13, "middle"))
-        body.append(_text(cx, top + plot_h + 38, f"{r['torch_ms']:.1f} → {r['cudintosh_ms']:.1f} ms", c["muted"],
-                          12, "middle"))
-    body.append(_text(left, height - 6, "context length T; PyTorch ms → cudintosh ms per call; dashed line = same speed",
+    body.append(_text(left, height - 6, "context length T; PyTorch time / cudintosh time, the two timed alternately; dashed line = same speed",
                       c["muted"], 12))
     return _svg(width, height, body, title)
 

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="370" viewBox="0 0 760 370" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Fused scale + causal mask + softmax vs PyTorch, forward + backward (higher is better)">
+<title>Fused scale + causal mask + softmax vs PyTorch, forward + backward (higher is better)</title>
+<text x="0.0" y="22.0" fill="#efefef" font-size="16" font-weight="600" text-anchor="start">Fused scale + causal mask + softmax vs PyTorch, forward + backward (higher is better)</text>
+<text x="0.0" y="44.0" fill="#9c9c9c" font-size="12.5" font-weight="400" text-anchor="start">Apple M2 16 GB · macOS 26.3 · PyTorch 2.16.0 · MLX 0.33.0 · float32 · 2026-12-29 · 8192 tokens per batch, 6 heads</text>
+<line x1="46" x2="750" y1="314.0" y2="314.0" stroke="#3a3a3a" stroke-width="1"/>
+<text x="38.0" y="318.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">0x</text>
+<line x1="46" x2="750" y1="268.0" y2="268.0" stroke="#3a3a3a" stroke-width="1.5" stroke-dasharray="4 4"/>
+<text x="38.0" y="272.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">1x</text>
+<line x1="46" x2="750" y1="222.0" y2="222.0" stroke="#3a3a3a" stroke-width="1"/>
+<text x="38.0" y="226.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">2x</text>
+<line x1="46" x2="750" y1="176.0" y2="176.0" stroke="#3a3a3a" stroke-width="1"/>
+<text x="38.0" y="180.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">3x</text>
+<line x1="46" x2="750" y1="130.0" y2="130.0" stroke="#3a3a3a" stroke-width="1"/>
+<text x="38.0" y="134.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">4x</text>
+<line x1="46" x2="750" y1="84.0" y2="84.0" stroke="#3a3a3a" stroke-width="1"/>
+<text x="38.0" y="88.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">5x</text>
+<path d="M84.4,314.0 V168.7 Q84.4,164.7 88.4,164.7 H144.4 Q148.4,164.7 148.4,168.7 V314.0 Z" fill="#e76624"/>
+<text x="116.4" y="156.7" fill="#efefef" font-size="14" font-weight="600" text-anchor="middle">3.2x</text>
+<text x="116.4" y="334.0" fill="#efefef" font-size="13" font-weight="400" text-anchor="middle">T = 128</text>
+<path d="M225.2,314.0 V169.0 Q225.2,165.0 229.2,165.0 H285.2 Q289.2,165.0 289.2,169.0 V314.0 Z" fill="#e76624"/>
+<text x="257.2" y="157.0" fill="#efefef" font-size="14" font-weight="600" text-anchor="middle">3.2x</text>
+<text x="257.2" y="334.0" fill="#efefef" font-size="13" font-weight="400" text-anchor="middle">T = 256</text>
+<path d="M366.0,314.0 V128.0 Q366.0,124.0 370.0,124.0 H426.0 Q430.0,124.0 430.0,128.0 V314.0 Z" fill="#e76624"/>
+<text x="398.0" y="116.0" fill="#efefef" font-size="14" font-weight="600" text-anchor="middle">4.1x</text>
+<text x="398.0" y="334.0" fill="#efefef" font-size="13" font-weight="400" text-anchor="middle">T = 512</text>
+<path d="M506.8,314.0 V133.5 Q506.8,129.5 510.8,129.5 H566.8 Q570.8,129.5 570.8,133.5 V314.0 Z" fill="#e76624"/>
+<text x="538.8" y="121.5" fill="#efefef" font-size="14" font-weight="600" text-anchor="middle">4.0x</text>
+<text x="538.8" y="334.0" fill="#efefef" font-size="13" font-weight="400" text-anchor="middle">T = 1024</text>
+<path d="M647.6,314.0 V155.3 Q647.6,151.3 651.6,151.3 H707.6 Q711.6,151.3 711.6,155.3 V314.0 Z" fill="#e76624"/>
+<text x="679.6" y="143.3" fill="#efefef" font-size="14" font-weight="600" text-anchor="middle">3.5x</text>
+<text x="679.6" y="334.0" fill="#efefef" font-size="13" font-weight="400" text-anchor="middle">T = 2048</text>
+<text x="46.0" y="364.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">context length T; PyTorch time / cudintosh time, the two timed alternately; dashed line = same speed</text>
+</svg>

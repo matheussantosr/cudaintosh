@@ -1,113 +1,236 @@
+<p align="right"><b>English</b> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.de.md">Deutsch</a></p>
+
 # cudintosh
 
-Faster training of small PyTorch models on Apple Silicon Macs.
+**CUDA never came to the Macintosh. So we wrote some kernels ourselves.**
 
-The name is a joke: CUDA, the thing every training stack is built on, does not exist on the Macintosh. cudintosh is the
-part that should have been there.
+cudintosh makes training PyTorch models faster on Apple Silicon Macs, with hand-written Metal kernels and one line of
+code. No C++ build, no Xcode, no leaving PyTorch.
 
-## Why
+[![tests](https://github.com/matheussantosr/cudintosh/actions/workflows/tests.yml/badge.svg)](https://github.com/matheussantosr/cudintosh/actions/workflows/tests.yml)
+![macOS on Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-black?logo=apple)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-A Mac with Apple Silicon has a capable GPU and memory shared between CPU and GPU. Training on it is still slow. PyTorch's
-`mps` backend runs many operations as separate GPU calls, each one a full pass over memory. Apple's MLX is the other
-option, but it means leaving PyTorch.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.svg">
+  <img alt="Milliseconds per training step for each backend on an M2 MacBook Air. cudintosh is the fastest." src="docs/images/bench-light.svg">
+</picture>
 
-cudintosh keeps PyTorch and makes small-model training on a Mac faster with Metal kernels written for this hardware,
-measured against plain PyTorch on `mps` and against MLX. It is open source, Mac only (Apple Silicon), and meant to be
-easy to try: one install, one command to see the numbers on your own machine.
+```python
+import cudintosh
 
-**Status:** early. Two Metal kernels exist and one of them makes a real training step faster. There is no one-line
-`cudintosh.optimize(model)` yet; the kernels are used by the benchmark model in this repo.
+model = cudintosh.optimize(model.to("mps"))  # that's it; train as usual
+```
 
-## Try it
+> **Status: early and honest.** One kernel makes a real training step faster today: 1.10x on a 10.8M-parameter GPT on
+> an M2 MacBook Air (measurement and caveats [below](#results)). That's a start, not a revolution. The goal is to keep
+> adding fused kernels until training on a Mac stops feeling like a compromise, and to measure every claim.
 
-Needs an Apple Silicon Mac and Python 3.10+.
+## Install
+
+You need a Mac with Apple Silicon (M1 or newer), Python 3.10+ and PyTorch 2.6+ (developed on macOS 26 with PyTorch 2.16).
 
 ```sh
-git clone <this repo> && cd cudintosh
+pip install git+https://github.com/matheussantosr/cudintosh
+```
+
+From source, with MLX for the comparison benchmarks and pytest for the tests:
+
+```sh
+git clone https://github.com/matheussantosr/cudintosh && cd cudintosh
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[mlx,dev]"
-
-python -m cudintosh.dashboard   # live view in the browser: PyTorch (mps) vs cudintosh, side by side
-python -m cudintosh.bench       # the table below, on your machine
 ```
 
-Tiny Shakespeare (1 MB) is downloaded into `data/` on the first run.
+## Quickstart
 
-Other commands:
+```python
+import torch
+import cudintosh
+
+model = MyGPT().to("mps")
+model = cudintosh.optimize(model)          # same object, changed in place
+
+opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+for x, y in batches:
+    loss = model(x, y)                     # first call: cudintosh looks at the model and prints what it replaced
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+```
+
+On the first forward pass it prints something like:
+
+```
+cudintosh: active
+  replaced 6 x scale + causal mask + softmax -> fused Metal kernel
+  replaced 6 x GELU -> Metal GELU
+```
+
+If it finds nothing it can speed up, it removes itself, leaves your model exactly as it was, and warns you.
+`cudintosh.report(model)` tells you what was found at any time, including what it skipped and why.
+
+### What `optimize` can find
+
+| pattern in your model | replaced with | effect measured here |
+|---|---|---|
+| `att = (q @ k.transpose(-2, -1)) * scale`<br>`att = att.masked_fill(mask, float("-inf"))`<br>`att = F.softmax(att, dim=-1)`<br>(nanoGPT, "Let's build GPT" and most small GPTs) | one fused Metal kernel for scale + causal mask + softmax, forward and backward | 3.2x to 4.1x on the op, 1.10x on the training step |
+| `F.scaled_dot_product_attention(q, k, v, is_causal=True)`, no mask, no dropout | the same fused kernel between two matmuls | about 1.4x faster than PyTorch's mps SDPA, forward + backward, at every context length from 128 to 2048; uses more memory (see [results](#results)) |
+| `nn.GELU()` and `F.gelu(x)` (exact form) | Metal GELU | same speed as PyTorch (it's already at memory bandwidth) |
+
+Everything else runs as plain PyTorch. In particular, cudintosh does **not** (yet) touch: attention masks that come
+from your inputs (padding masks), `masked_fill` with `torch.finfo(dtype).min` instead of `-inf`, SDPA with
+`attn_mask` or dropout, LayerNorm, matmuls, optimizers, or anything on a device other than `mps`. Every rewrite checks
+its inputs again when it runs (device, dtype, shapes, and that the mask really is causal) and falls back to the original
+PyTorch code if anything doesn't fit, so a false match costs speed, not correctness.
+
+How it works: `optimize` wraps your model's `forward` in `torch.compile` with a small custom backend (not Inductor).
+TorchDynamo captures the forward as a graph; cudintosh pattern-matches it, swaps in its ops and runs the graph as
+ordinary eager PyTorch. Your parameters, buffers and `state_dict` are untouched. Two things to know: tracing makes
+the first step slower (by under a second on the benchmark model), and a `copy.deepcopy` of an optimized model shares the wrapped forward, so
+optimize the copy separately.
+
+### The ops
+
+If `optimize` can't follow your model, call the kernels directly. They run the Metal kernel on `mps` tensors
+(float32, float16, bfloat16) and fall back to plain PyTorch anywhere else, with autograd in both cases:
+
+```python
+import cudintosh.ops as cops
+
+y = cops.causal_attention(q, k, v)                     # (batch, heads, T, head_dim), like SDPA with is_causal=True
+p = cops.causal_softmax(scores, scale=head_dim ** -0.5)  # softmax(scores * scale) with a causal mask
+h = cops.gelu(x)
+```
+
+## Live dashboard
 
 ```sh
-python -m cudintosh.bench --backends mps cudintosh mlx mlx-compiled mps-sdpa mlx-sdpa cpu
+python -m cudintosh.dashboard                        # PyTorch (mps) vs cudintosh, live in your browser
 python -m cudintosh.dashboard --lanes mps cudintosh mlx --steps 500
-python -m cudintosh.profile          # where the time goes in one mps training step
-python -m cudintosh.opbench softmax  # one kernel against the PyTorch ops it replaces
-python -m pytest tests               # kernels against PyTorch, forward and backward
 ```
 
-## What is measured
-
-A small character-level GPT in the spirit of Karpathy's "Let's build GPT": 6 layers, 6 heads, embedding 384, context
-256, batch 32, GELU, no dropout, about 10.8M parameters, trained on Tiny Shakespeare with AdamW (lr 3e-4). The same
-model is written in PyTorch (`cudintosh/models/torch_gpt.py`) and MLX (`cudintosh/models/mlx_gpt.py`) with the same
-initialization scheme, the same optimizer settings and the same batches.
-
-- Every step ends with a full synchronization (`torch.mps.synchronize()` and `loss.item()`, or `mx.eval`), so the time
-  is what the hardware took.
-- 50 steps per GPU backend (20 on CPU); the first 10 are warm-up and are not timed. The number reported is the median.
-- Each backend runs in its own process, after a pause for the machine to cool down. The macOS thermal state is recorded
-  per step: on a fanless MacBook Air, sustained load can make a step several times slower within a run.
+It trains the same model on the same batches in each lane, one step each in turn, and plots time per step, tokens per
+second, loss and memory as they happen. Only the standard library and one HTML file.
 
 ## Results
 
-Apple M2 MacBook Air (8-core GPU, 16 GB), macOS 26.3, Python 3.12.13, PyTorch 2.16.0, MLX 0.33.0, float32.
-Measured on 2026-12-29 with `python -m cudintosh.bench --backends mps cudintosh mlx mlx-compiled mps-sdpa mlx-sdpa cpu`.
+All numbers below were measured on one machine: **MacBook Air M2 (8-core GPU, 16 GB, fanless), macOS 26.3, Python
+3.12.13, PyTorch 2.16.0, MLX 0.33.0, float32, on 2026-12-29.**
 
-| backend | ms / step (median) | tokens / s | vs PyTorch mps |
-|---|---:|---:|---:|
-| PyTorch `mps` | 389.8 | 21,016 | 1.00x |
-| **cudintosh** (PyTorch `mps` + Metal kernels) | **354.6** | **23,100** | **1.10x** |
-| PyTorch `mps`, `scaled_dot_product_attention` | 381.8 | 21,458 | 1.02x |
-| MLX | 519.6 | 15,766 | 0.75x |
-| MLX, `mx.compile` | 404.2 | 20,265 | 0.96x |
-| MLX, `mx.fast.scaled_dot_product_attention` | 677.1 | 12,099 | 0.58x |
-| PyTorch CPU | 1664.6 | 4,921 | 0.23x |
+The model is a character-level GPT in the spirit of Karpathy's "Let's build GPT": 6 layers, 6 heads, embedding 384,
+context 256, batch 32, GELU, no dropout, 10.8M parameters, trained on Tiny Shakespeare with AdamW (lr 3e-4). The same
+model is written in PyTorch and in MLX with the same initialization scheme, optimizer settings and batches. Every step
+ends with a full GPU synchronization; the first 10 of 50 steps are not timed (CPU: 20 steps); the number is the median.
+Each backend runs in its own process after a pause for the Mac to cool down, and the macOS thermal state is recorded
+at every step.
 
-PyTorch `mps` and cudintosh ran with the thermal state nominal; from the MLX rows on, the Mac reported "fair". The
-first four rows had a p10 to p90 spread under 1%, and an earlier run of the same backends (all GPU rows nominal) gave
-389.9 ms for PyTorch `mps`, 519.1 ms for MLX and 404.3 ms for compiled MLX. The SDPA and CPU rows were noisier in this
-run; in the earlier one, PyTorch SDPA took 377.5 ms, MLX fast SDPA 483.4 ms and the CPU 1162.1 ms. On this model and
-this Mac, MLX was not faster than PyTorch `mps`.
+| backend | ms / step (median) | p10 to p90 | tokens / s | vs PyTorch mps |
+|---|---:|---:|---:|---:|
+| **cudintosh** (PyTorch `mps` + Metal kernels) | **354.6** | 354.3 to 354.9 | **23,100** | **1.10x** |
+| PyTorch `mps`, `scaled_dot_product_attention` | 381.8 | 377.5 to 398.2 | 21,458 | 1.02x |
+| PyTorch `mps` | 389.8 | 389.7 to 390.1 | 21,016 | 1.00x |
+| MLX, `mx.compile` | 404.2 | 403.6 to 405.8 | 20,265 | 0.96x |
+| MLX | 519.6 | 518.9 to 520.7 | 15,766 | 0.75x |
+| MLX, `mx.fast.scaled_dot_product_attention` | 677.1 | 570.9 to 928.4 | 12,099 | 0.58x |
+| PyTorch CPU | 1664.6 | 1507.7 to 1753.0 | 4,921 | 0.23x |
 
-The cudintosh model reaches the same loss as plain PyTorch: over 50 steps the two loss curves differ by at most 8e-6.
+Command: `python -m cudintosh.bench --backends mps cudintosh mlx mlx-compiled mps-sdpa mlx-sdpa cpu --cooldown 60`
+(raw data in [`docs/data/bench.json`](docs/data/bench.json)). In that run the cudintosh backend switched the kernels on
+through flags in the benchmark model; it now goes through `cudintosh.optimize`, which uses the same kernels. A shorter
+re-run through `optimize` the same evening gave 379.3 ms against 417.5 ms for plain PyTorch, again 1.10x (20 steps,
+thermal state "fair", which is why both are slower than in the table).
 
-### The kernels
+Caveats, honestly:
 
-Both are written in Metal Shading Language and compiled at runtime with `torch.mps.compile_shader`, which ships with
-PyTorch, so there is no C++ extension to build. Each one has a backward pass and is tested against PyTorch in float32,
-float16 and bfloat16.
+- **One model, one chip.** A bigger model spends more of its time in matmuls, which cudintosh does not touch, so it will
+  probably gain less than 1.10x (not measured yet). Other chips may differ in either direction. [Send your numbers.](#run-the-benchmark-on-your-mac-and-send-your-numbers)
+- **MLX was slower than PyTorch here**, which goes against what many people expect. I have not profiled the MLX side
+  yet, so treat those rows as "what this benchmark measured", not as a verdict on MLX.
+- **Some rows are noisy.** PyTorch and cudintosh ran with the thermal state "nominal" and a p10 to p90 spread under 1%;
+  from the MLX rows on the Mac reported "fair". The two SDPA rows and the CPU row had wide spreads; an earlier run gave
+  377.5 ms for PyTorch SDPA, 483.4 ms for MLX fast SDPA and 1162.1 ms for the CPU. Later that evening, with other apps
+  busy, steps on every backend became up to 10x slower in the middle of a run, so those runs were thrown away. On a
+  fanless Mac, run the bench more than once and distrust wide spreads.
+- **Same loss.** Over 50 steps the cudintosh and PyTorch loss curves differ by at most 8e-6. Memory is the same as
+  plain PyTorch (1,635 vs 1,636 MB); PyTorch's SDPA used less (1,421 MB).
 
-- **Fused scale + causal mask + softmax** (`cudintosh/kernels/softmax.py`). Plain PyTorch attention does
-  `att * scale`, `masked_fill` and `softmax` as three passes over the (batch, heads, T, T) score tensor, and three more
-  backward. The kernel does one pass each way, reads only the unmasked triangle, and uses one SIMD group per row with
-  an online softmax. On the small GPT's shape (32, 6, 256, 256) in float32: forward 3.88 ms to 1.08 ms (3.6x), forward
-  plus backward 8.21 ms to 2.25 ms (3.6x). This is where the 1.10x step speedup comes from.
-- **GELU** (`cudintosh/kernels/gelu.py`). Same speed as PyTorch's (about 90 GB/s, close to the M2's memory
-  bandwidth). An elementwise op on its own cannot beat a good existing kernel; it only helps once fused into something
-  else. It is here as the simplest working example of the approach.
+### The fused softmax across context lengths
 
-## Dashboard
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/softmax-sweep-dark.svg">
+  <img alt="Speedup of the fused scale, causal mask and softmax kernel over PyTorch at context lengths 128 to 2048: between 3.2x and 4.1x." src="docs/images/softmax-sweep-light.svg">
+</picture>
 
-`python -m cudintosh.dashboard` opens a local page that trains PyTorch `mps` and cudintosh (and MLX with
-`--lanes mps cudintosh mlx`) on the same batches, one step each in turn, and shows time per step, tokens per second,
-loss and memory live. It uses only the Python standard library and a single HTML file. A terminal version and more
-views are planned.
+`python -m cudintosh.opbench sweep`, forward + backward, float32, 8192 tokens per batch, 6 heads; PyTorch and
+cudintosh were timed in alternating rounds so a busy or warm machine slows both alike. This run had the thermal state
+"fair" and background load, so the absolute times are higher than on an idle Mac (on an idle Mac, at T = 256:
+8.21 ms for PyTorch against 2.25 ms, 3.6x); the ratios are what the chart shows. In the same run, whole causal
+attention (head size 64) through `cudintosh.ops.causal_attention` against PyTorch's `scaled_dot_product_attention`:
+5.4 vs 7.7 ms at T = 128, 9.2 vs 13.1 at 256, 16.5 vs 23.7 at 512, 39.9 vs 55.5 at 1024 and 249 vs 363 at 2048
+(raw data in [`docs/data/softmax-sweep.json`](docs/data/softmax-sweep.json)).
 
-## Plan
+The GELU kernel runs at the same speed as PyTorch's (about 90 GB/s, close to the M2's memory bandwidth, 1.00x forward
+and backward). An elementwise op on its own can't beat a good kernel; it will help once fused into the matmul before
+it. It's in the repo as the simplest complete example of a kernel.
 
-1. ~~**Measure:** train the same small GPT with PyTorch on `mps`, on the CPU and with MLX, and find where the time goes.~~
-2. ~~**First kernel:** one Metal kernel called from PyTorch, checked against the original operation and timed.~~
-3. **Fused kernels** for the heaviest steps: attention (next: a fused attention that never writes the T x T matrix),
-   LayerNorm, the optimizer update.
-4. **One line to use it:** a model passed through `cudintosh.optimize(model)` trains faster with no other change.
-5. **Publish the numbers:** time and memory per step against plain PyTorch and MLX, on every Mac it has been tested on.
+## How it works
 
-Only Apple Silicon is supported. There are no plans for Windows or Linux.
+PyTorch's `mps` backend runs most operations as separate GPU kernels, and each one reads its inputs from memory and
+writes its output back. For big matrix multiplications that's fine: they are compute-bound, and on this M2 they already
+run at roughly 80% of the GPU's estimated float32 peak. But a third of a small GPT's step is the opposite kind of work: cheap
+elementwise ops that each make a full pass over large tensors. Attention is the worst case, since scaling, masking
+and softmaxing the (batch, heads, T, T) score matrix takes three passes forward and three backward, 50 MB each on
+the benchmark model.
+
+cudintosh replaces groups of those passes with one Metal kernel. The fused softmax gives each row of the score matrix
+to one SIMD group (32 GPU threads), reads only the visible half of the causal triangle, computes the max and the sum
+in a single pass with the "online softmax" trick, and writes the probabilities once; the backward is a single pass too.
+The kernels are plain Metal source strings compiled at runtime with `torch.mps.compile_shader`, which ships with
+PyTorch, so installing cudintosh is just `pip install`. Read [`cudintosh/kernels/softmax.py`](cudintosh/kernels/softmax.py),
+it's commented line by line.
+
+## Roadmap
+
+- [x] Benchmark harness: PyTorch `mps` vs MLX vs CPU, with synchronization, warm-up and thermal tracking
+- [x] First kernels: GELU, fused scale + causal mask + softmax (forward and backward)
+- [x] `cudintosh.optimize(model)`
+- [ ] Fused attention that never writes the T x T matrix (flash-attention style): less memory and the next big speedup
+- [ ] float16 / bfloat16 training with `torch.autocast`, measured against MLX in bf16
+- [ ] Fused LayerNorm, and GELU fused into the matmul before it
+- [ ] Profile the MLX side to understand why it was slower here
+- [ ] Compare with `torch.compile` (Inductor) on `mps`
+- [ ] Results on more chips: M1, M3, M4, Pro, Max, Ultra (that's where you come in)
+
+## Run the benchmark on your Mac and send your numbers
+
+The numbers above come from one chip. If you have a different Mac, two commands get yours:
+
+```sh
+pip install -e ".[mlx]"     # in a clone of this repo
+python -m cudintosh.bench --backends mps cudintosh mlx mlx-compiled mps-sdpa cpu --cooldown 60
+```
+
+Then open a [benchmark result issue](https://github.com/matheussantosr/cudintosh/issues/new?template=benchmark_result.yml)
+and paste the output. It takes about ten minutes, most of it waiting for the Mac to cool down between backends. Results
+from M1, M3 and M4 chips, and from Macs with fans, are especially welcome.
+
+Other tools in the repo:
+
+```sh
+python -m cudintosh.profile          # where the GPU time of one mps training step goes, per op
+python -m cudintosh.opbench softmax  # one kernel against the PyTorch ops it replaces
+python -m cudintosh.opbench sweep    # the fused softmax at context lengths 128 to 2048
+python -m cudintosh.plots            # redraw the charts in docs/images from docs/data
+python -m pytest tests               # every kernel against PyTorch, forward and backward
+```
+
+## Contributing
+
+Bug reports, benchmark numbers, models that `optimize` should understand, and new kernels are all welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests and a step-by-step guide to adding a kernel.
+
+## License
+
+[MIT](LICENSE). Mac only, on purpose: there are no plans for Windows or Linux (they have CUDA).
