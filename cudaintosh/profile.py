@@ -2,6 +2,13 @@
 
     python -m cudaintosh.profile                 # small preset
     python -m cudaintosh.profile --steps 5 --trace traces/mps.json
+    python -m cudaintosh.profile --hf HuggingFaceTB/SmolLM2-135M --seq 1024 --backend cudaintosh-adamw
+
+With --hf, the step is a Hugging Face model's (as in `python -m cudaintosh.memory`), with backend "sdpa" (plain
+PyTorch) or "cudaintosh" / "cudaintosh-adamw" (cudaintosh.optimize, and cudaintosh.AdamW). It also times the forward
+pass, the backward pass and the optimizer step separately. The Metal kernels are not aten ops, so the synchronous view
+cannot name them: the time between one aten op and the next (Python, and the GPU finishing any Metal kernel launched
+in between, waited for with a sync before each op) is reported as "outside aten".
 
 Two views:
 
@@ -44,6 +51,7 @@ VIEW_OPS = {
 
 CATEGORIES = [
     ("matmul", ("mm", "bmm", "addmm", "matmul", "linear", "baddbmm")),
+    ("attention (SDPA)", ("_scaled_dot_product", "scaled_dot_product")),
     ("softmax", ("_softmax", "_softmax_backward_data")),
     ("layernorm", ("native_layer_norm", "native_layer_norm_backward")),
     ("gelu", ("gelu", "gelu_backward")),
@@ -66,13 +74,18 @@ def base_name(func) -> str:
 
 
 class SyncTimer(TorchDispatchMode):
-    def __init__(self, device: str = "mps"):
+    def __init__(self, device: str = "mps", gaps: bool = False):
         super().__init__()
         self.device = device
         self.times = defaultdict(float)
         self.counts = defaultdict(int)
         self.cpu_ops = defaultdict(int)
         self.sync_cost = self._measure_sync()
+        # gaps=True: sync before every op as well, and count the time since the previous op ended as "outside aten"
+        # (GPU work launched outside aten, such as the Metal kernels, plus Python).
+        self.gaps = gaps
+        self.outside = 0.0
+        self._last = None
 
     @staticmethod
     def _measure_sync(n: int = 300) -> float:
@@ -88,11 +101,17 @@ class SyncTimer(TorchDispatchMode):
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
         name = base_name(func)
+        if self.gaps and name not in VIEW_OPS:
+            torch.mps.synchronize()
+            now = time.perf_counter()
+            if self._last is not None:
+                self.outside += max(now - self._last - self.sync_cost, 0.0)
         t0 = time.perf_counter()
         out = func(*args, **kwargs)
         if name not in VIEW_OPS:
             torch.mps.synchronize()
-            dt = time.perf_counter() - t0 - self.sync_cost
+            self._last = time.perf_counter()
+            dt = self._last - t0 - self.sync_cost
             self.times[name] += max(dt, 0.0)
             self.counts[name] += 1
         devices = {t.device.type for t in tree_flatten((args, kwargs, out))[0] if isinstance(t, torch.Tensor)}
@@ -101,8 +120,93 @@ class SyncTimer(TorchDispatchMode):
         return out
 
 
+def print_breakdown(timer: SyncTimer, steps: int, top: int) -> None:
+    total = sum(timer.times.values()) + timer.outside
+    by_cat = defaultdict(float)
+    cat_counts = defaultdict(int)
+    for name, t in timer.times.items():
+        by_cat[category(name)] += t
+        cat_counts[category(name)] += timer.counts[name]
+    if timer.gaps:
+        by_cat["outside aten (Metal kernels, Python)"] = timer.outside
+    print(f"{'category':<40}{'ms/step':>10}{'share':>8}{'ops/step':>10}")
+    for cat, t in sorted(by_cat.items(), key=lambda kv: -kv[1]):
+        print(f"{cat:<40}{t / steps * 1000:>10.2f}{t / total:>8.1%}{cat_counts[cat] / steps:>10.0f}")
+    print(f"\n{'aten op':<40}{'ms/step':>10}{'share':>8}{'calls/step':>12}{'us/call':>10}")
+    for name, t in sorted(timer.times.items(), key=lambda kv: -kv[1])[:top]:
+        c = timer.counts[name]
+        print(f"{name:<40}{t / steps * 1000:>10.2f}{t / total:>8.1%}{c / steps:>12.0f}{t / c * 1e6:>10.0f}")
+
+
+def profile_hf(args) -> None:
+    """Time a Hugging Face model's training step: plain, by phase, and per aten op (see the module docstring)."""
+    import numpy as np
+
+    import cudaintosh
+    from cudaintosh.memory import load_model
+    from cudaintosh.thermal import thermal_name
+
+    torch.manual_seed(0)
+    model = load_model(args.hf, args.backend, args.dtype, args.checkpointing)
+    opt = (cudaintosh.AdamW if args.backend == "cudaintosh-adamw" else torch.optim.AdamW)(
+        model.parameters(), lr=1e-5, **({"fused": True} if args.fused_adam else {}))
+    gen = torch.Generator().manual_seed(1)
+    ids = torch.randint(0, model.config.vocab_size, (args.batch, args.seq), generator=gen).to("mps")
+
+    def step():
+        loss = model(input_ids=ids, labels=ids).loss
+        loss.backward()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        return loss
+
+    for _ in range(args.warmup):
+        step().item()
+    plain, phases = [], {"forward": [], "backward": [], "optimizer": []}
+    for _ in range(args.steps):
+        torch.mps.synchronize()
+        t0 = time.perf_counter()
+        step().item()
+        plain.append((time.perf_counter() - t0) * 1000)
+    for _ in range(args.steps):
+        torch.mps.synchronize()
+        t0 = time.perf_counter()
+        loss = model(input_ids=ids, labels=ids).loss
+        torch.mps.synchronize()
+        t1 = time.perf_counter()
+        loss.backward()
+        torch.mps.synchronize()
+        t2 = time.perf_counter()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        torch.mps.synchronize()
+        t3 = time.perf_counter()
+        for key, dt in zip(phases, (t1 - t0, t2 - t1, t3 - t2)):
+            phases[key].append(dt * 1000)
+    print(f"{args.hf}, backend {args.backend}, {args.dtype}, batch {args.batch}, seq {args.seq}"
+          + (", AdamW(fused=True)" if args.fused_adam else "") + (", checkpointing" if args.checkpointing else "")
+          + f", thermal {thermal_name()}")
+    print(f"plain step: {np.median(plain):.1f} ms (median of {args.steps})")
+    total = sum(np.median(v) for v in phases.values())
+    for key, v in phases.items():
+        print(f"  {key:<10} {np.median(v):8.1f} ms  {np.median(v) / total:6.1%}")
+
+    timer = SyncTimer(gaps=True)
+    with timer:
+        for _ in range(args.steps):
+            step().item()
+    print(f"\nwith a sync before and after every op ({args.steps} steps, thermal {thermal_name()}):")
+    print_breakdown(timer, args.steps, args.top)
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--hf", metavar="MODEL", help="profile this Hugging Face model instead of the small GPT")
+    p.add_argument("--backend", default="sdpa", choices=["sdpa", "cudaintosh", "cudaintosh-adamw"], help="--hf only")
+    p.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"], help="--hf only")
+    p.add_argument("--batch", type=int, default=1, help="--hf only")
+    p.add_argument("--seq", type=int, default=1024, help="--hf only")
+    p.add_argument("--checkpointing", action="store_true", help="--hf only")
     p.add_argument("--preset", default="small", choices=list(PRESETS))
     p.add_argument("--steps", type=int, default=5, help="profiled steps (after warm-up)")
     p.add_argument("--warmup", type=int, default=5)
@@ -111,6 +215,9 @@ def main(argv=None) -> None:
     p.add_argument("--trace", type=Path, help="also save a torch.profiler chrome trace here")
     p.add_argument("--top", type=int, default=25)
     args = p.parse_args(argv)
+    if args.hf:
+        profile_hf(args)
+        return
 
     ds = data.load()
     cfg = preset(args.preset, vocab_size=ds.vocab_size)
@@ -156,20 +263,7 @@ def main(argv=None) -> None:
           f"(after subtracting a {timer.sync_cost * 1e6:.0f} us round trip per op)")
     n_ops = sum(timer.counts.values()) / args.steps
     print(f"GPU-launching aten ops per step: {n_ops:.0f}\n")
-
-    by_cat = defaultdict(float)
-    cat_counts = defaultdict(int)
-    for name, t in timer.times.items():
-        by_cat[category(name)] += t
-        cat_counts[category(name)] += timer.counts[name]
-    print(f"{'category':<28}{'ms/step':>10}{'share':>8}{'ops/step':>10}")
-    for cat, t in sorted(by_cat.items(), key=lambda kv: -kv[1]):
-        print(f"{cat:<28}{t / args.steps * 1000:>10.2f}{t / total:>8.1%}{cat_counts[cat] / args.steps:>10.0f}")
-
-    print(f"\n{'aten op':<36}{'ms/step':>10}{'share':>8}{'calls/step':>12}{'us/call':>10}")
-    for name, t in sorted(timer.times.items(), key=lambda kv: -kv[1])[: args.top]:
-        c = timer.counts[name]
-        print(f"{name:<36}{t / args.steps * 1000:>10.2f}{t / total:>8.1%}{c / args.steps:>12.0f}{t / c * 1e6:>10.0f}")
+    print_breakdown(timer, args.steps, args.top)
 
     # The optimizer on its own, timed without per-op syncs.
     for _ in range(3):
