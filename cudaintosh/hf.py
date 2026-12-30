@@ -161,44 +161,142 @@ def _note_fallback(module, reason: str) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# The fused loss: replaces lm_head + cross-entropy in the model's forward when labels are given.
+
+LOSS = "lm_head + cross-entropy -> fused linear cross-entropy (logits never stored)"
+# Causal LM classes whose forward is exactly: base model -> last hidden state -> lm_head -> self.loss_function.
+# (Gemma's logit soft-capping or Cohere's logit scale, for example, would change that, so they are not listed.)
+FUSED_LOSS_MODELS = {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM", "MistralForCausalLM",
+                     "GPT2LMHeadModel"}
+_LOSS_ONLY_KWARGS = ("num_items_in_batch", "ignore_index")
+
+
+def _why_no_fused_loss(model) -> str | None:
+    name = type(model).__name__
+    if name not in FUSED_LOSS_MODELS:
+        return f"{name} is not one of the models the fused loss knows ({', '.join(sorted(FUSED_LOSS_MODELS))})"
+    head = model.get_output_embeddings()
+    if not isinstance(head, nn.Linear):
+        return "the output layer is not an nn.Linear"
+    for attr in ("final_logit_softcapping", "logit_scale"):
+        if getattr(model.config, attr, None) not in (None, 1.0):
+            return f"config.{attr} is set"
+    return None
+
+
+def _install_fused_loss(model, report) -> None:
+    """Replace model.forward (on this instance only) with one that computes the loss without the full logits.
+
+    Only training-style calls are changed: labels given, gradients enabled, a supported device and dtype, and no
+    positional arguments past input_ids. Everything else (generation, evaluation, return_dict=False, ...) runs the
+    original forward. In the changed calls the output's `logits` is None: the logits are never built.
+    """
+    from cudaintosh.kernels.cross_entropy import linear_cross_entropy
+    from cudaintosh.kernels.metal import supported
+
+    original = model.forward
+    base = getattr(model, model.base_model_prefix)
+    head = model.get_output_embeddings()
+
+    def forward(input_ids=None, *args, labels=None, logits_to_keep=0, **kwargs):
+        reason = None
+        if labels is None or not torch.is_grad_enabled():
+            reason = ""  # not a training call: nothing to report
+        elif args or kwargs.get("return_dict") is False or kwargs.get("shift_labels") is not None:
+            reason = "positional arguments, return_dict=False or shift_labels in the call"
+        elif not supported(head.weight):
+            reason = f"lm_head weight on {head.weight.device.type} in {head.weight.dtype}"
+        elif not (isinstance(logits_to_keep, int) and logits_to_keep == 0):
+            reason = "logits_to_keep is set"
+        if reason is not None:
+            if reason:
+                report.fallbacks[f"loss: {reason}"] += 1
+            return original(input_ids, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+
+        loss_kwargs = {k: kwargs.pop(k) for k in _LOSS_ONLY_KWARGS if k in kwargs}
+        outputs = base(input_ids=input_ids, **kwargs)
+        hidden = outputs.last_hidden_state
+        # transformers shifts inside the loss: the hidden state at position t predicts labels[t + 1].
+        shifted = torch.nn.functional.pad(labels, (0, 1), value=-100)[..., 1:].to(hidden.device)
+        loss = linear_cross_entropy(hidden, head.weight, shifted, bias=head.bias,
+                                    ignore_index=loss_kwargs.get("ignore_index", -100),
+                                    num_items=loss_kwargs.get("num_items_in_batch"))
+        from transformers.modeling_outputs import CausalLMOutputWithPast
+
+        fields = {"loss": loss, "logits": None, "hidden_states": getattr(outputs, "hidden_states", None),
+                  "attentions": getattr(outputs, "attentions", None)}
+        for cache_name in ("cache", "past_key_values"):  # renamed in transformers 5.x
+            if cache_name in CausalLMOutputWithPast.__dataclass_fields__:
+                fields[cache_name] = getattr(outputs, cache_name, None)
+        return CausalLMOutputWithPast(**fields)
+
+    forward.__wrapped__ = original
+    model.forward = forward
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # optimize() for transformers models.
 
 
-def optimize(model: nn.Module, verbose: bool = True):
-    """Switch a transformers model to the cudaintosh attention. Returns the same model; see cudaintosh.optimize."""
+def optimize(model: nn.Module, verbose: bool = True, attention: bool = True, loss: bool = True):
+    """Switch a transformers model to cudaintosh's kernels. Returns the same model; see cudaintosh.optimize.
+
+    attention: use the blocked attention through transformers' attention interface.
+    loss: compute lm_head + cross-entropy with the fused linear cross-entropy when labels are given.
+    """
     from cudaintosh.rewrite import Report
 
     report = Report()
     model._cudaintosh = report
-
-    try:
-        from transformers import AttentionInterface  # noqa: F401
-        from transformers.masking_utils import AttentionMaskInterface  # noqa: F401
-    except ImportError:
-        return _unchanged(model, report, "model unchanged, this transformers version has no AttentionMaskInterface "
-                                         "(tested with transformers 5.x)")
-    if not getattr(model, "_supports_attention_backend", False) or not model._can_set_attn_implementation():
-        return _unchanged(model, report, f"model unchanged, {type(model).__name__} does not take custom attention "
-                                         "functions (it does not use transformers' AttentionInterface)")
-
     config = model.config
-    previous = config._attn_implementation
-    register()
-    model.set_attn_implementation(NAME)
-    if config._attn_implementation != NAME:
-        return _unchanged(model, report, f"model unchanged, transformers kept attn_implementation={previous!r}")
-    report.previous_attn_implementation = previous
+    changed = []
 
-    layers = getattr(config, "num_hidden_layers", None) or getattr(config, "n_layer", None)
-    report.replaced[(REPLACED, f"{layers} layers" if layers else "all layers")] += 1
-    report.notes.extend(_static_notes(model))
-    report.status = f"active (attn_implementation {previous!r} -> {NAME!r})"
+    if attention:
+        why = _switch_attention(model, report)
+        if why is None:
+            changed.append(f"attn_implementation {report.previous_attn_implementation!r} -> {NAME!r}")
+        else:
+            report.skipped.append(f"attention: {why}")
+    if loss:
+        why = _why_no_fused_loss(model)
+        if why is None:
+            _install_fused_loss(model, report)
+            report.replaced[(LOSS, "the output layer")] += 1
+            changed.append("fused loss")
+        else:
+            report.skipped.append(f"loss: {why}")
+
+    if not changed:
+        return _unchanged(model, report, "model unchanged")
+    report.notes.extend(_static_notes(model) if attention else [])
+    report.status = f"active ({', '.join(changed)})"
     for sub in model.modules():  # every config a layer may point to, so fallbacks land in this report
         if getattr(sub, "config", None) is not None:
             _reports[id(sub.config)] = report
     if verbose:
         print(report)
     return model
+
+
+def _switch_attention(model, report) -> str | None:
+    """Set attn_implementation to cudaintosh. Returns None on success, else why it was not possible."""
+    try:
+        from transformers import AttentionInterface  # noqa: F401
+        from transformers.masking_utils import AttentionMaskInterface  # noqa: F401
+    except ImportError:
+        return "this transformers version has no AttentionMaskInterface (tested with transformers 5.x)"
+    if not getattr(model, "_supports_attention_backend", False) or not model._can_set_attn_implementation():
+        return f"{type(model).__name__} does not take custom attention functions (no AttentionInterface)"
+    config = model.config
+    previous = config._attn_implementation
+    register()
+    model.set_attn_implementation(NAME)
+    if config._attn_implementation != NAME:
+        return f"transformers kept attn_implementation={previous!r}"
+    report.previous_attn_implementation = previous
+    layers = getattr(config, "num_hidden_layers", None) or getattr(config, "n_layer", None)
+    report.replaced[(REPLACED, f"{layers} layers" if layers else "all layers")] += 1
+    return None
 
 
 def _unchanged(model, report, status: str):

@@ -77,7 +77,8 @@ class Report:
         return "\n".join(lines)
 
 
-def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, verbose: bool = True) -> nn.Module:
+def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, loss: bool = True,
+             verbose: bool = True) -> nn.Module:
     """Use cudaintosh's Metal kernels inside `model` wherever a supported pattern is found. Returns the same model.
 
     A Hugging Face transformers model is switched to the blocked attention kernels right away, through
@@ -93,7 +94,7 @@ def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, ver
 
     if hf.is_transformers_model(model):
         # Hugging Face models get their attention switched through transformers' own extension point instead.
-        return model if attention is False else hf.optimize(model, verbose=verbose)
+        return hf.optimize(model, verbose=verbose, attention=attention, loss=loss)
     if "forward" in model.__dict__ and hasattr(model, "_cudaintosh"):
         return model  # already optimized and active
 

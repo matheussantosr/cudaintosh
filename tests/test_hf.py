@@ -53,7 +53,11 @@ def loss_logits_grads(model, ids, mask):
     labels = ids.masked_fill(mask == 0, -100) if mask is not None else ids
     out = model(input_ids=ids, attention_mask=mask, labels=labels)
     grads = torch.autograd.grad(out.loss, [p for p in model.parameters()], allow_unused=True)
-    return out.loss.detach(), out.logits.detach(), grads
+    logits = out.logits
+    if logits is None:  # the fused loss never builds the logits; get them from a call without labels
+        with torch.no_grad():
+            logits = model(input_ids=ids, attention_mask=mask).logits
+    return out.loss.detach(), logits.detach(), grads
 
 
 def assert_same_training_step(model, ids, mask, rtol=1e-4, atol=1e-4):
@@ -166,6 +170,38 @@ def test_report_mentions_the_switch():
     cudaintosh.optimize(model, verbose=False)
     text = str(cudaintosh.report(model))
     assert "blocked Metal attention" in text and "2 layers" in text and "'sdpa' -> 'cudaintosh'" in text
+
+
+@pytest.mark.parametrize("kind", ["gpt2", "llama", "qwen2"])
+def test_fused_loss_is_used_in_training_calls_only(kind):
+    model = tiny(kind).train()
+    ids, mask = batch(model.config.vocab_size)
+    cudaintosh.optimize(model, verbose=False)
+    assert any(pattern == hf.LOSS for pattern, _ in cudaintosh.report(model).replaced)
+    out = model(input_ids=ids, attention_mask=mask, labels=ids)
+    assert out.logits is None and torch.isfinite(out.loss)  # the logits were never built
+    with torch.no_grad():  # evaluation: the original forward, with logits
+        out = model(input_ids=ids, attention_mask=mask, labels=ids)
+    assert out.logits is not None and out.logits.shape[:2] == ids.shape
+
+
+def test_fused_loss_num_items_in_batch():
+    model = tiny("llama").train()
+    ids, mask = batch(model.config.vocab_size)
+    labels = ids.masked_fill(mask == 0, -100)
+    n = torch.tensor(97, device="mps")
+    ref = model(input_ids=ids, attention_mask=mask, labels=labels, num_items_in_batch=n).loss
+    cudaintosh.optimize(model, verbose=False)
+    got = model(input_ids=ids, attention_mask=mask, labels=labels, num_items_in_batch=n)
+    assert got.logits is None
+    torch.testing.assert_close(got.loss, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_loss_false_keeps_the_logits():
+    model = tiny("llama").train()
+    ids, _ = batch(model.config.vocab_size)
+    cudaintosh.optimize(model, verbose=False, loss=False)
+    assert model(input_ids=ids, labels=ids).logits is not None
 
 
 # ---------------------------------------------------------------------------------------------------------------------
