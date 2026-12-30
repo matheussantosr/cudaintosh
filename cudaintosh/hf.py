@@ -1,0 +1,238 @@
+"""Hugging Face transformers models on cudaintosh's blocked attention kernels.
+
+    import cudaintosh
+    model = AutoModelForCausalLM.from_pretrained("HuggingFaceTB/SmolLM2-135M").to("mps")
+    cudaintosh.optimize(model)   # prints what it switched; train as usual
+
+How it works. transformers lets other libraries register an attention function under a name (`AttentionInterface`),
+together with the function that builds the attention mask for it (`AttentionMaskInterface`); a model then uses it
+through `model.set_attn_implementation(name)` or `from_pretrained(..., attn_implementation=name)`. `register()` adds
+"cudaintosh" to both, and `optimize()` switches the model to it. No model code is patched or traced.
+
+The mask builder keeps the mask small. For plain causal attention it returns None (no padding) or the (batch, Tk)
+padding mask itself, which the kernels read directly, instead of the (batch, 1, Tq, Tk) tensor SDPA gets. Anything
+else (sliding windows, packed sequences, custom masks) gets SDPA's usual 4-d mask, and the attention function hands
+those layers to SDPA.
+
+The attention function runs the kernels when it can and otherwise calls transformers' own SDPA attention with the
+same arguments, so a layer it cannot handle still computes the right thing, just without the memory saving. The
+first time a reason to fall back comes up it warns, and `cudaintosh.report(model)` lists every reason seen.
+Fallbacks: tensors not on mps or not float32/float16/bfloat16, head dims other than 32/64/80/96/128, attention
+dropout while training (p > 0), sliding-window layers, soft-capping, attention sinks, position biases (ALiBi, T5),
+non-causal attention (encoders, cross-attention), custom 4-d masks and packed sequences.
+"""
+
+from __future__ import annotations
+
+import sys
+import warnings
+import torch
+import torch.nn as nn
+
+from cudaintosh.kernels.flash_attention import flash_attention, why_unsupported
+
+NAME = "cudaintosh"
+REPLACED = "attention -> blocked Metal attention (transformers attention backend)"
+
+# Reports of the models switched by optimize(), by id of their config (shared by all attention layers of a model), so
+# the attention function can record fallbacks in the right report.
+_reports: dict[int, object] = {}
+_warned: set[str] = set()
+
+
+def is_transformers_model(model) -> bool:
+    """True if `model` is a transformers PreTrainedModel (without importing transformers if it is not loaded)."""
+    transformers = sys.modules.get("transformers")
+    if transformers is None:
+        return False
+    return isinstance(model, transformers.PreTrainedModel)
+
+
+def register() -> None:
+    """Make attn_implementation="cudaintosh" available to every transformers model in this process."""
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface
+
+    AttentionInterface.register(NAME, attention_forward)
+    AttentionMaskInterface.register(NAME, attention_mask)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The mask builder, called by the model once per forward pass (not once per layer).
+
+
+def attention_mask(batch_size, q_length, kv_length, q_offset=0, kv_offset=0, mask_function=None, attention_mask=None,
+                   **kwargs):
+    """Build the mask for the cudaintosh attention: None, a (batch, kv_length) bool padding mask, or SDPA's mask.
+
+    The first two mean "causal, aligned to the bottom-right corner, plus this padding", which is what the kernels
+    implement. That holds when the model asks for the plain causal mask and the queries are the last q_length
+    positions of the keys (no cache, or a growing cache); anything else falls back to SDPA's mask builder.
+    """
+    from transformers.masking_utils import causal_mask_function, prepare_padding_mask, sdpa_mask
+
+    bottom_right = (isinstance(q_offset, int) and isinstance(kv_offset, int)
+                    and q_offset + q_length == kv_offset + kv_length)
+    if mask_function is causal_mask_function and bottom_right:
+        padding = prepare_padding_mask(attention_mask, kv_length, kv_offset)
+        if padding is not None:
+            padding = padding[:, kv_offset:kv_offset + kv_length].bool()
+            if bool(padding.all()):
+                padding = None
+        if padding is None and (q_length == kv_length or q_length == 1):
+            return None
+        if padding is None:
+            # Queries in the middle of the keys with no padding: say so explicitly, because SDPA, if a layer falls
+            # back to it, reads a missing mask as "causal from the top-left corner".
+            padding = torch.ones(batch_size, kv_length, dtype=torch.bool, device=kwargs.get("device", "cpu"))
+        return padding
+    return sdpa_mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, q_offset=q_offset,
+                     kv_offset=kv_offset, mask_function=mask_function, attention_mask=attention_mask, **kwargs)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The attention function, called by every attention layer.
+
+
+def attention_forward(module: nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+                      attention_mask: torch.Tensor | None, dropout: float = 0.0, scaling: float | None = None,
+                      is_causal: bool | None = None, **kwargs):
+    """transformers attention function: (B, H, Tq, D) query, (B, Hkv, Tk, D) key/value -> ((B, Tq, H, D), None)."""
+    reason = _why_fallback(module, query, key, value, attention_mask, dropout, is_causal, kwargs)
+    if reason is not None:
+        _note_fallback(module, reason)
+        from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+        return sdpa_attention_forward(module, query, key, value, _as_sdpa_mask(attention_mask, query, key),
+                                      dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs)
+    out = flash_attention(query, key, value, causal=True, key_mask=attention_mask, scale=scaling)
+    # The kernel stores its output as (B, Tq, H, D), so this transpose is already contiguous: no copy.
+    return out.transpose(1, 2), None
+
+
+def _why_fallback(module, query, key, value, attention_mask, dropout, is_causal, kwargs) -> str | None:
+    """None if the kernels can run this call, otherwise the reason (short, user-facing)."""
+    if kwargs.get("output_attentions"):
+        return "output_attentions=True needs the attention weights, which blocked attention never stores"
+    if kwargs.get("sliding_window") is not None:
+        return "sliding-window attention layers"
+    if kwargs.get("softcap") is not None:
+        return "attention logit soft-capping"
+    if kwargs.get("s_aux") is not None or kwargs.get("sinks") is not None:
+        return "attention sinks"
+    if kwargs.get("position_bias") is not None:
+        return "position bias added to the scores (ALiBi, T5-style relative attention)"
+    if dropout and dropout > 0:
+        return (f"attention dropout (p={dropout:g}) while training; set the model's attention dropout to 0 "
+                "(for GPT-2, attn_pdrop=0.0) to use the kernels")
+    causal = is_causal if is_causal is not None else getattr(module, "is_causal", True)
+    if not causal:
+        return "non-causal attention (encoder or cross-attention)"
+    reason = why_unsupported(query, key, value)
+    if reason is not None:
+        return reason
+    if attention_mask is not None:
+        if attention_mask.dim() != 2:
+            return "a 4-d attention mask (custom mask or packed sequences)"
+        if tuple(attention_mask.shape) != (query.size(0), key.size(2)):
+            return "an attention mask whose shape does not match the keys"
+    if key.size(2) < query.size(2):
+        return "fewer keys than queries"
+    return None
+
+
+def _as_sdpa_mask(attention_mask, query, key):
+    """Turn the 2-d padding mask from `attention_mask()` back into the 4-d boolean mask SDPA expects."""
+    if attention_mask is None or attention_mask.dim() != 2:
+        return attention_mask
+    tq, tk = query.size(2), key.size(2)
+    causal = torch.ones(tq, tk, dtype=torch.bool, device=query.device).tril(tk - tq)
+    return causal.view(1, 1, tq, tk) & attention_mask.bool().view(attention_mask.size(0), 1, 1, tk)
+
+
+def _note_fallback(module, reason: str) -> None:
+    config = getattr(module, "config", None)
+    report = _reports.get(id(config)) if config is not None else None
+    if report is not None:
+        report.fallbacks[reason] += 1
+    if reason not in _warned:
+        _warned.add(reason)
+        warnings.warn(f"cudaintosh: attention falls back to SDPA for {reason}", stacklevel=3)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# optimize() for transformers models.
+
+
+def optimize(model: nn.Module, verbose: bool = True):
+    """Switch a transformers model to the cudaintosh attention. Returns the same model; see cudaintosh.optimize."""
+    from cudaintosh.rewrite import Report
+
+    report = Report()
+    model._cudaintosh = report
+
+    try:
+        from transformers import AttentionInterface  # noqa: F401
+        from transformers.masking_utils import AttentionMaskInterface  # noqa: F401
+    except ImportError:
+        return _unchanged(model, report, "model unchanged, this transformers version has no AttentionMaskInterface "
+                                         "(tested with transformers 5.x)")
+    if not getattr(model, "_supports_attention_backend", False) or not model._can_set_attn_implementation():
+        return _unchanged(model, report, f"model unchanged, {type(model).__name__} does not take custom attention "
+                                         "functions (it does not use transformers' AttentionInterface)")
+
+    config = model.config
+    previous = config._attn_implementation
+    register()
+    model.set_attn_implementation(NAME)
+    if config._attn_implementation != NAME:
+        return _unchanged(model, report, f"model unchanged, transformers kept attn_implementation={previous!r}")
+    report.previous_attn_implementation = previous
+
+    layers = getattr(config, "num_hidden_layers", None) or getattr(config, "n_layer", None)
+    report.replaced[(REPLACED, f"{layers} layers" if layers else "all layers")] += 1
+    report.notes.extend(_static_notes(model))
+    report.status = f"active (attn_implementation {previous!r} -> {NAME!r})"
+    for sub in model.modules():  # every config a layer may point to, so fallbacks land in this report
+        if getattr(sub, "config", None) is not None:
+            _reports[id(sub.config)] = report
+    if verbose:
+        print(report)
+    return model
+
+
+def _unchanged(model, report, status: str):
+    report.status = status
+    warnings.warn(str(report), stacklevel=3)
+    return model
+
+
+def _static_notes(model) -> list[str]:
+    """Things visible in the config that will make some layers fall back to SDPA, said up front."""
+    config, notes = model.config, []
+    param = next(model.parameters(), None)
+    if param is not None and param.device.type != "mps":
+        notes.append(f"the model is on {param.device.type}; move it to mps, or every layer falls back to SDPA")
+    layer_types = getattr(config, "layer_types", None) or []
+    sliding = sum(t != "full_attention" for t in layer_types)
+    if sliding or (getattr(config, "use_sliding_window", False) and getattr(config, "sliding_window", None)):
+        notes.append(f"{sliding or 'some'} sliding-window or local attention layers stay on SDPA")
+    if getattr(config, "add_cross_attention", False) or getattr(config, "is_encoder_decoder", False):
+        notes.append("cross-attention and encoder layers stay on SDPA")
+    if not getattr(config, "is_causal", True):
+        notes.append("the model is not causal; its attention stays on SDPA")
+    for name in ("attn_pdrop", "attention_dropout", "attention_probs_dropout_prob"):
+        p = getattr(config, name, 0.0) or 0.0
+        if p > 0:
+            notes.append(f"{name}={p:g}: in training mode attention falls back to SDPA (set it to 0.0 to train with "
+                         "the kernels; eval mode is not affected)")
+    head_dim = getattr(config, "head_dim", None)
+    if head_dim is None and getattr(config, "num_attention_heads", None):
+        head_dim = config.hidden_size // config.num_attention_heads
+    if head_dim is None and getattr(config, "n_head", None):
+        head_dim = config.n_embd // config.n_head
+    from cudaintosh.kernels.flash_attention import HEAD_DIMS
+
+    if head_dim is not None and head_dim not in HEAD_DIMS:
+        notes.append(f"head dim {head_dim} is not one the kernels are compiled for {HEAD_DIMS}; attention stays on SDPA")
+    return notes

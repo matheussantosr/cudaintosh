@@ -53,21 +53,35 @@ class Report:
     status: str = "waiting for the first forward pass"
     replaced: Counter = field(default_factory=Counter)  # (pattern, module path) -> times seen
     skipped: list[str] = field(default_factory=list)  # near misses, with the reason
+    notes: list[str] = field(default_factory=list)  # things to know (transformers models)
+    fallbacks: Counter = field(default_factory=Counter)  # reason -> calls that ran plain PyTorch at run time
+    previous_attn_implementation: str | None = None  # transformers models: what to switch back to
 
     def __str__(self) -> str:
         lines = [f"cudaintosh: {self.status}"]
         by_pattern = Counter()
-        for pattern, _ in self.replaced:
+        for pattern, where in self.replaced:
             by_pattern[pattern] += 1
         for pattern, n in by_pattern.items():
-            lines.append(f"  replaced {n} x {pattern}")
+            wheres = [w for p, w in self.replaced if p == pattern]
+            if len(wheres) == 1 and wheres[0].endswith("layers"):
+                lines.append(f"  replaced {pattern} in {wheres[0]}")
+            else:
+                lines.append(f"  replaced {n} x {pattern}")
         for reason in dict.fromkeys(self.skipped):  # unique, in order
             lines.append(f"  not replaced: {reason}")
+        for note in dict.fromkeys(self.notes):
+            lines.append(f"  note: {note}")
+        for reason, n in self.fallbacks.items():
+            lines.append(f"  fell back to PyTorch {n} x: {reason}")
         return "\n".join(lines)
 
 
 def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, verbose: bool = True) -> nn.Module:
     """Use cudaintosh's Metal kernels inside `model` wherever a supported pattern is found. Returns the same model.
+
+    A Hugging Face transformers model is switched to the blocked attention kernels right away, through
+    transformers' attention interface (see cudaintosh.hf); any other model is handled as below.
 
     The model is changed in place and its parameters, buffers and state_dict are untouched. Move it to the GPU
     (`model.to("mps")`) before the first forward pass: that is when the patterns are looked for. Set `attention` or
@@ -75,6 +89,11 @@ def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, ver
     """
     if not isinstance(model, nn.Module):
         raise TypeError(f"cudaintosh.optimize expects an nn.Module, got {type(model).__name__}")
+    from cudaintosh import hf
+
+    if hf.is_transformers_model(model):
+        # Hugging Face models get their attention switched through transformers' own extension point instead.
+        return model if attention is False else hf.optimize(model, verbose=verbose)
     if "forward" in model.__dict__ and hasattr(model, "_cudaintosh"):
         return model  # already optimized and active
 
