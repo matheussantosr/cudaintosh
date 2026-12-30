@@ -21,16 +21,20 @@ def train_torch(
     steps: int,
     device: str = "mps",
     sdpa: bool = False,
-    act_factory=None,
-    fused_softmax: bool = False,
+    cudintosh: dict | None = None,
     seed: int = 0,
 ) -> Iterator[dict]:
+    """Train the PyTorch GPT. `cudintosh` is None for plain PyTorch, or the keyword arguments for cudintosh.optimize."""
     import torch
 
     from cudintosh.models.torch_gpt import GPT
 
     torch.manual_seed(seed)
-    model = GPT(cfg, sdpa=sdpa, act_factory=act_factory, fused_softmax=fused_softmax).to(device)
+    model = GPT(cfg, sdpa=sdpa).to(device)
+    if cudintosh is not None:
+        from cudintosh import optimize
+
+        optimize(model, verbose=False, **cudintosh)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     batches = Batches(ds.train, cfg.batch_size, cfg.block_size, seed=seed)
     sync = torch.mps.synchronize if device == "mps" else (lambda: None)

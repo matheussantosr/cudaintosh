@@ -21,7 +21,13 @@ from cudintosh.config import PRESETS, preset
 from cudintosh.thermal import thermal_name, thermal_state
 
 BACKENDS = ["mps", "cpu", "mlx"]
-# "cudintosh" is PyTorch on mps with every cudintosh kernel switched on (today: Metal GELU and fused softmax).
+# PyTorch backends that go through cudintosh.optimize, and the options they pass to it. "cudintosh" is the plain
+# PyTorch model with every pattern switched on; the other two switch on one pattern at a time.
+CUDINTOSH_BACKENDS = {
+    "cudintosh": {},
+    "mps-metal-gelu": {"attention": False},
+    "mps-fused-softmax": {"gelu": False},
+}
 EXTRA_BACKENDS = ["cudintosh", "mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu", "mps-fused-softmax"]
 RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
 
@@ -52,14 +58,8 @@ def run_worker(backend: str, args) -> dict:
         gen = train.train_mlx(cfg, ds, args.steps, sdpa=backend == "mlx-sdpa", compile=backend == "mlx-compiled")
     else:
         device = "cpu" if backend == "cpu" else "mps"
-        act_factory = None
-        if backend in ("mps-metal-gelu", "cudintosh"):
-            from cudintosh.kernels import MetalGELU
-
-            act_factory = MetalGELU
-        fused = backend in ("mps-fused-softmax", "cudintosh")
         gen = train.train_torch(cfg, ds, args.steps, device=device, sdpa=backend == "mps-sdpa",
-                                act_factory=act_factory, fused_softmax=fused)
+                                cudintosh=CUDINTOSH_BACKENDS.get(backend))
 
     records = []
     params = None
