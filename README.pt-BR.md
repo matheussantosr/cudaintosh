@@ -1,10 +1,11 @@
 <p align="right"><a href="README.md">English</a> · <b>Português (Brasil)</b> · <a href="README.de.md">Deutsch</a></p>
 
 <p align="center">
-  <img src="docs/logo/icon.svg" alt="" width="140">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/lockup-dark.svg">
+    <img src="docs/logo/lockup.svg" alt="cudaintosh" width="460">
+  </picture>
 </p>
-
-<h1 align="center">cudaintosh</h1>
 
 **A CUDA nunca chegou ao Macintosh. Então a gente escreveu uns kernels por conta própria.**
 
