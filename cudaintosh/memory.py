@@ -192,7 +192,7 @@ def search(args, backend: str) -> dict:
 
     def run(v: int) -> bool:
         batch, seq = (args.batch, v) if args.mode == "seq" else (v, args.seq)
-        wait_cool(args.cooldown)
+        wait_cool(args.cooldown, args.max_thermal)
         r = attempt(args, backend, batch, seq, steps=args.steps, warmup=1)
         tried.append(r)
         print(f"  {backend:<11} batch {batch:>3} seq {seq:>6}: {describe(r)}", flush=True)
@@ -225,14 +225,20 @@ def search(args, backend: str) -> dict:
     return {"backend": backend, "best": lo, "capped": False, "first_failure": hi, "attempts": tried}
 
 
-def wait_cool(max_s: float) -> None:
+def wait_cool(max_s: float, level: int = 1) -> None:
+    """Wait up to max_s seconds for the thermal state to drop to `level` or below (1 = moderate, "fair").
+
+    A fanless Mac can sit at "heavy" for an hour while it charges, so waiting for "nominal" may never end; the
+    commands that compare backends interleave them instead, so both see the same conditions. At "trapping" (3) or
+    worse the wait has no time limit: nothing measured there would mean anything.
+    """
     from cudaintosh.thermal import thermal_name, thermal_state
 
     t0 = time.time()
-    if thermal_state() > 0 and max_s > 0:
-        print(f"  waiting up to {max_s:.0f} s for the thermal state to return to nominal (now {thermal_name()})",
+    if thermal_state() > level and max_s > 0:
+        print(f"  waiting up to {max_s:.0f} s for thermal state <= {thermal_name(level)} (now {thermal_name()})",
               flush=True)
-    while thermal_state() > 0 and time.time() - t0 < max_s:
+    while thermal_state() >= 3 or (thermal_state() > level and time.time() - t0 < max_s):
         time.sleep(2)
 
 
@@ -269,28 +275,76 @@ def cmd_search(args) -> None:
                           "cap": args.max_seq if args.mode == "seq" else args.max_batch, "results": results})
 
 
+def _pool(parts: list[dict], warmup: int) -> dict:
+    """One backend's result from its alternating rounds: the timed steps of every round pooled together."""
+    import numpy as np
+
+    bad = next((r for r in parts if not r["ok"]), None)
+    if bad is not None:
+        return bad
+    ms = [m for r in parts for m in r["ms"][warmup:]]
+    out = dict(parts[0])
+    tokens = out["batch"] * out["seq"]
+    out.update({
+        "ms": ms, "ms_median": float(np.median(ms)), "ms_p10": float(np.percentile(ms, 10)),
+        "ms_p90": float(np.percentile(ms, 90)), "tokens_per_s": tokens / (float(np.median(ms)) / 1000),
+        "losses": [x for r in parts for x in r["losses"]],
+        "thermal": [t for r in parts for t in r["thermal"][warmup:]],
+        "peak_allocated_bytes": max(r["peak_allocated_bytes"] for r in parts),
+        "peak_driver_bytes": max(r["peak_driver_bytes"] for r in parts),
+        "round_ms_median": [r["ms_median"] for r in parts], "rounds": len(parts),
+        "thermal_before": [r.get("thermal_before") for r in parts],
+    })
+    return out
+
+
 def cmd_speed(args) -> None:
-    """Tokens per second at a few lengths, each backend in its own process, after a cool-down."""
+    """Tokens per second at a few lengths, the backends interleaved in short alternating rounds.
+
+    For each length, every round runs each backend once (in a fresh process, a few warm-up steps and then
+    --steps timed ones), and the order flips every round (A B, B A, ...), so a Mac that heats up or cools down during
+    the measurement affects both alike. The ratio between backends is the number to trust; the absolute times carry
+    the thermal state they were measured in.
+    """
     from cudaintosh.thermal import thermal_name
 
     rows = []
     for seq in args.lengths:
-        for backend in args.backends:
-            wait_cool(args.cooldown)
-            state = thermal_name()
-            r = attempt(args, backend, args.batch, seq, steps=args.steps, warmup=args.warmup)
-            r["thermal_before"] = state
-            rows.append(r)
-            print(f"  {backend:<11} batch {args.batch} seq {seq:>6} (thermal {state}): {describe(r)}", flush=True)
-    save(args, "speed", {"model": args.model, "dtype": args.dtype, "checkpointing": args.checkpointing, "batch": args.batch, "steps": args.steps,
-                         "warmup": args.warmup, "results": rows})
+        parts: dict[str, list] = {b: [] for b in args.backends}
+        for k in range(args.rounds):
+            order = args.backends if k % 2 == 0 else list(reversed(args.backends))
+            for backend in order:
+                if parts[backend] and not parts[backend][-1]["ok"]:
+                    continue  # out of memory once is enough
+                if backend == order[0]:  # once per round: the backends of a round run back to back
+                    wait_cool(args.cooldown, args.max_thermal)
+                state = thermal_name()
+                r = attempt(args, backend, args.batch, seq, steps=args.warmup + args.steps, warmup=args.warmup)
+                r["thermal_before"] = state
+                parts[backend].append(r)
+                print(f"  round {k + 1} {backend:<16} batch {args.batch} seq {seq:>6} (thermal {state}): "
+                      f"{describe(r)}", flush=True)
+        pooled = {b: _pool(v, args.warmup) for b, v in parts.items()}
+        rows.extend(pooled.values())
+        base = pooled[args.backends[0]]
+        for b in args.backends[1:]:
+            r = pooled[b]
+            if r["ok"] and base["ok"]:
+                rounds = [x / y for x, y in zip(base["round_ms_median"], r["round_ms_median"])]
+                r["speedup_vs_" + args.backends[0]] = base["ms_median"] / r["ms_median"]
+                r["round_speedups"] = rounds
+                print(f"  seq {seq}: {b} {base['ms_median'] / r['ms_median']:.2f}x vs {args.backends[0]} "
+                      f"(rounds: {', '.join(f'{x:.2f}x' for x in rounds)})", flush=True)
+    save(args, "speed", {"model": args.model, "dtype": args.dtype, "checkpointing": args.checkpointing,
+                         "batch": args.batch, "steps": args.steps, "warmup": args.warmup, "rounds": args.rounds,
+                         "interleaved": True, "results": rows})
 
 
 def cmd_loss(args) -> None:
     """A short training run on real text with each backend: the loss curves should lie on top of each other."""
     rows = []
     for backend in args.backends:
-        wait_cool(args.cooldown)
+        wait_cool(args.cooldown, args.max_thermal)
         env_args = argparse.Namespace(**{**vars(args), "backend": backend})
         r = _loss_run_subprocess(env_args)
         rows.append(r)
@@ -377,7 +431,10 @@ def main(argv=None) -> None:
         s.add_argument("--warmup", type=int, default=warmup)
         s.add_argument("--memory-fraction", type=float, default=0.8,
                        help="PYTORCH_MPS_HIGH_WATERMARK_RATIO for the attempts (default 0.8)")
-        s.add_argument("--cooldown", type=float, default=60, help="wait up to this long for nominal thermal state")
+        s.add_argument("--cooldown", type=float, default=600,
+                       help="before each attempt, wait up to this many seconds for --max-thermal (default 600)")
+        s.add_argument("--max-thermal", type=int, default=1,
+                       help="thermal state to wait for: 0 nominal, 1 moderate (default), 2 heavy")
         s.add_argument("--timeout", type=float, default=900, help="seconds before an attempt is killed")
         s.add_argument("--checkpointing", action="store_true", help="gradient checkpointing (recompute activations)")
         s.add_argument("--out", type=Path)
@@ -393,8 +450,9 @@ def main(argv=None) -> None:
     s.add_argument("--beyond-positions", action="store_true",
                    help="search past the model's max_position_embeddings (memory only; not a trained length)")
 
-    s = sub.add_parser("speed", help="tokens per second at a few lengths")
-    common(s, steps=8, warmup=3)
+    s = sub.add_parser("speed", help="tokens per second at a few lengths, backends interleaved")
+    common(s, steps=5, warmup=2)
+    s.add_argument("--rounds", type=int, default=2, help="alternating rounds per length (timed steps = rounds x steps)")
     s.add_argument("--lengths", type=int, nargs="+", default=[512, 1024, 2048])
 
     s = sub.add_parser("loss", help="short training run on real text: do the loss curves match?")
