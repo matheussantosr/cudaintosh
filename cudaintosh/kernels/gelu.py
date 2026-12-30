@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import torch
 
-from cudintosh.kernels.metal import check, compile_library
+from cudaintosh.kernels.metal import check, compile_library
 
 SOURCE = r"""
 #include <c10/metal/special_math.h>

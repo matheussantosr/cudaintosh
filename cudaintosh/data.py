@@ -16,13 +16,13 @@ URL = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshake
 
 
 def _default_data_dir() -> Path:
-    """$CUDINTOSH_DATA if set; data/ in a source checkout; ~/.cache/cudintosh for an installed package."""
-    if "CUDINTOSH_DATA" in os.environ:
-        return Path(os.environ["CUDINTOSH_DATA"])
+    """$CUDAINTOSH_DATA if set; data/ in a source checkout; ~/.cache/cudaintosh for an installed package."""
+    if "CUDAINTOSH_DATA" in os.environ:
+        return Path(os.environ["CUDAINTOSH_DATA"])
     repo = Path(__file__).resolve().parent.parent
     if (repo / "pyproject.toml").exists():
         return repo / "data"
-    return Path.home() / ".cache" / "cudintosh"
+    return Path.home() / ".cache" / "cudaintosh"
 
 
 DATA_DIR = _default_data_dir()

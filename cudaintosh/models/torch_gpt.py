@@ -1,7 +1,7 @@
 """A small character-level GPT in PyTorch, in the spirit of Karpathy's "Let's build GPT".
 
 Attention is written out by hand (q @ k^T, scale, causal mask, softmax, @ v), the way most small GPTs are, so the
-profiler shows each piece and cudintosh.optimize has something to find. Pass sdpa=True to use
+profiler shows each piece and cudaintosh.optimize has something to find. Pass sdpa=True to use
 F.scaled_dot_product_attention instead.
 """
 
@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from cudintosh.config import GPTConfig
+from cudaintosh.config import GPTConfig
 
 
 class CausalSelfAttention(nn.Module):

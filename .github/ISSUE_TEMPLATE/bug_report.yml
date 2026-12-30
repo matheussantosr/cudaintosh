@@ -18,8 +18,8 @@ body:
   - type: textarea
     id: report
     attributes:
-      label: cudintosh.report(model)
-      description: If you used cudintosh.optimize, paste `print(cudintosh.report(model))` after the first forward pass.
+      label: cudaintosh.report(model)
+      description: If you used cudaintosh.optimize, paste `print(cudaintosh.report(model))` after the first forward pass.
       render: text
   - type: input
     id: mac

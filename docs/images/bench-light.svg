@@ -2,7 +2,7 @@
 <title>Time per training step, 10.8M-parameter GPT (lower is better)</title>
 <text x="0.0" y="22.0" fill="#191919" font-size="16" font-weight="600" text-anchor="start">Time per training step, 10.8M-parameter GPT (lower is better)</text>
 <text x="0.0" y="44.0" fill="#666666" font-size="12.5" font-weight="400" text-anchor="start">Apple M2 16 GB · macOS 26.3 · PyTorch 2.16.0 · MLX 0.33.0 · float32 · 2026-12-29</text>
-<text x="178.0" y="95.0" fill="#191919" font-size="13" font-weight="600" text-anchor="end">cudintosh</text>
+<text x="178.0" y="95.0" fill="#191919" font-size="13" font-weight="600" text-anchor="end">cudaintosh</text>
 <path d="M190.0,82.0 H264.3 Q268.3,82.0 268.3,86.0 V100.0 Q268.3,104.0 264.3,104.0 H190.0 Z" fill="#f47230"/>
 <line x1="268.3" x2="268.4" y1="93.0" y2="93.0" stroke="#191919" stroke-opacity="0.55" stroke-width="1.5"/>
 <text x="276.4" y="95.0" fill="#191919" font-size="13" font-weight="600" text-anchor="start">355 ms · 1.10x</text>

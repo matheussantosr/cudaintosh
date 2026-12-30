@@ -1,7 +1,7 @@
-"""Live training dashboard: plain PyTorch and cudintosh (and optionally MLX) training side by side.
+"""Live training dashboard: plain PyTorch and cudaintosh (and optionally MLX) training side by side.
 
-    python -m cudintosh.dashboard                     # opens http://127.0.0.1:8765
-    python -m cudintosh.dashboard --lanes mps cudintosh mlx --steps 500
+    python -m cudaintosh.dashboard                     # opens http://127.0.0.1:8765
+    python -m cudaintosh.dashboard --lanes mps cudaintosh mlx --steps 500
 
 The lanes train the same model on the same batches in one process, one step each in turn, so they share the GPU
 fairly and see the same thermal conditions. Each step ends with a full sync, so the times shown are real.
@@ -17,14 +17,14 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from cudintosh.config import PRESETS, preset
-from cudintosh.thermal import thermal_state
+from cudaintosh.config import PRESETS, preset
+from cudaintosh.thermal import thermal_state
 
 HERE = Path(__file__).resolve().parent
 
 LANES = {
     "mps": "PyTorch (mps)",
-    "cudintosh": "cudintosh",
+    "cudaintosh": "cudaintosh",
     "mlx": "MLX",
     "mlx-compiled": "MLX (compiled)",
     "cpu": "PyTorch (CPU)",
@@ -52,14 +52,14 @@ class Hub:
 
 
 def make_gen(lane: str, cfg, ds, steps: int):
-    from cudintosh import train
+    from cudaintosh import train
 
     if lane == "mps":
         return train.train_torch(cfg, ds, steps, device="mps")
     if lane == "cpu":
         return train.train_torch(cfg, ds, steps, device="cpu")
-    if lane == "cudintosh":
-        return train.train_torch(cfg, ds, steps, device="mps", cudintosh={})
+    if lane == "cudaintosh":
+        return train.train_torch(cfg, ds, steps, device="mps", cudaintosh={})
     if lane in ("mlx", "mlx-compiled"):
         return train.train_mlx(cfg, ds, steps, compile=lane == "mlx-compiled")
     raise ValueError(lane)
@@ -147,15 +147,15 @@ def make_handler(hub: Hub):
 
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--lanes", nargs="+", default=["mps", "cudintosh"], choices=list(LANES))
+    p.add_argument("--lanes", nargs="+", default=["mps", "cudaintosh"], choices=list(LANES))
     p.add_argument("--preset", default="small", choices=list(PRESETS))
     p.add_argument("--steps", type=int, default=300)
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-open", action="store_true", help="do not open the browser")
     args = p.parse_args(argv)
 
-    from cudintosh import data
-    from cudintosh.bench import versions
+    from cudaintosh import data
+    from cudaintosh.bench import versions
 
     ds = data.load()
     cfg = preset(args.preset, vocab_size=ds.vocab_size)
@@ -170,7 +170,7 @@ def main(argv=None) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(hub))
     server.daemon_threads = True
     url = f"http://127.0.0.1:{args.port}"
-    print(f"cudintosh dashboard at {url}  (ctrl-c to stop)")
+    print(f"cudaintosh dashboard at {url}  (ctrl-c to stop)")
     threading.Thread(target=trainer, args=(hub, args.lanes, cfg, ds, args.steps), daemon=True).start()
     if not args.no_open:
         webbrowser.open(url)

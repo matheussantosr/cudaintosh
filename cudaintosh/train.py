@@ -11,8 +11,8 @@ from typing import Iterator
 
 import numpy as np
 
-from cudintosh.config import GPTConfig
-from cudintosh.data import Batches, CharDataset
+from cudaintosh.config import GPTConfig
+from cudaintosh.data import Batches, CharDataset
 
 
 def train_torch(
@@ -21,20 +21,20 @@ def train_torch(
     steps: int,
     device: str = "mps",
     sdpa: bool = False,
-    cudintosh: dict | None = None,
+    cudaintosh: dict | None = None,
     seed: int = 0,
 ) -> Iterator[dict]:
-    """Train the PyTorch GPT. `cudintosh` is None for plain PyTorch, or the keyword arguments for cudintosh.optimize."""
+    """Train the PyTorch GPT. `cudaintosh` is None for plain PyTorch, or the keyword arguments for cudaintosh.optimize."""
     import torch
 
-    from cudintosh.models.torch_gpt import GPT
+    from cudaintosh.models.torch_gpt import GPT
 
     torch.manual_seed(seed)
     model = GPT(cfg, sdpa=sdpa).to(device)
-    if cudintosh is not None:
-        from cudintosh import optimize
+    if cudaintosh is not None:
+        from cudaintosh import optimize
 
-        optimize(model, verbose=False, **cudintosh)
+        optimize(model, verbose=False, **cudaintosh)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     batches = Batches(ds.train, cfg.batch_size, cfg.block_size, seed=seed)
     sync = torch.mps.synchronize if device == "mps" else (lambda: None)
@@ -69,7 +69,7 @@ def train_mlx(cfg: GPTConfig, ds: CharDataset, steps: int, sdpa: bool = False, c
     import mlx.nn as nn
     import mlx.optimizers as optim
 
-    from cudintosh.models.mlx_gpt import GPT
+    from cudaintosh.models.mlx_gpt import GPT
 
     mx.random.seed(seed)
     model = GPT(cfg, sdpa=sdpa)

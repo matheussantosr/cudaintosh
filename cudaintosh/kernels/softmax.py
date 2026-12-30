@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import torch
 
-from cudintosh.kernels.metal import check, compile_library
+from cudaintosh.kernels.metal import check, compile_library
 
 # Thread layout, shared by both kernels:
 #

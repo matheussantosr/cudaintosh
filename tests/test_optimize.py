@@ -6,9 +6,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import cudintosh
-from cudintosh.config import preset
-from cudintosh.models.torch_gpt import GPT
+import cudaintosh
+from cudaintosh.config import preset
+from cudaintosh.models.torch_gpt import GPT
 
 pytestmark = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple Silicon GPU")
 
@@ -30,23 +30,23 @@ def loss_and_grads(model, x):
 
 
 def test_gpt_with_handwritten_attention_matches_plain_pytorch():
-    plain, fast = tiny_gpt(), cudintosh.optimize(tiny_gpt(), verbose=False)
+    plain, fast = tiny_gpt(), cudaintosh.optimize(tiny_gpt(), verbose=False)
     x = tokens()
     loss_ref, grads_ref = loss_and_grads(plain, x)
     loss, grads = loss_and_grads(fast, x)
     torch.testing.assert_close(loss, loss_ref, rtol=1e-5, atol=1e-5)
     for g, gr in zip(grads, grads_ref):
         torch.testing.assert_close(g, gr, rtol=1e-4, atol=1e-5)
-    rep = cudintosh.report(fast)
+    rep = cudaintosh.report(fast)
     assert rep.status == "active"
     patterns = {p for p, _ in rep.replaced}
-    assert patterns == {cudintosh.rewrite.ATTENTION_SOFTMAX, cudintosh.rewrite.GELU}
+    assert patterns == {cudaintosh.rewrite.ATTENTION_SOFTMAX, cudaintosh.rewrite.GELU}
     assert len(rep.replaced) == 4  # 2 layers x (attention softmax + GELU)
     assert "forward" in fast.__dict__
 
 
 def test_shorter_sequence_after_the_first_call_still_matches():
-    plain, fast = tiny_gpt(), cudintosh.optimize(tiny_gpt(), verbose=False)
+    plain, fast = tiny_gpt(), cudaintosh.optimize(tiny_gpt(), verbose=False)
     for T in (64, 17, 40):
         x = tokens(T, seed=T)
         torch.testing.assert_close(fast(x)[0], plain(x)[0], rtol=1e-5, atol=1e-5)
@@ -55,7 +55,7 @@ def test_shorter_sequence_after_the_first_call_still_matches():
 def test_state_dict_is_unchanged():
     model = tiny_gpt()
     keys = list(model.state_dict())
-    cudintosh.optimize(model, verbose=False)
+    cudaintosh.optimize(model, verbose=False)
     model(tokens())
     assert list(model.state_dict()) == keys
 
@@ -88,7 +88,7 @@ class NanoGPTAttention(nn.Module):
 def test_nanogpt_style_attention(sdpa):
     torch.manual_seed(0)
     plain = NanoGPTAttention(sdpa=sdpa).to("mps")
-    fast = cudintosh.optimize(NanoGPTAttention(sdpa=sdpa).to("mps"), verbose=False)
+    fast = cudaintosh.optimize(NanoGPTAttention(sdpa=sdpa).to("mps"), verbose=False)
     fast.load_state_dict(plain.state_dict())
     x = torch.randn(3, 32, 64, device="mps", requires_grad=True)
     out, ref = fast(x), plain(x)
@@ -96,8 +96,8 @@ def test_nanogpt_style_attention(sdpa):
     g = torch.randn_like(out)
     torch.testing.assert_close(torch.autograd.grad(out, x, g)[0], torch.autograd.grad(ref, x, g)[0],
                                rtol=1e-4, atol=1e-5)
-    expected = cudintosh.rewrite.SDPA if sdpa else cudintosh.rewrite.ATTENTION_SOFTMAX
-    assert [p for p, _ in cudintosh.report(fast).replaced] == [expected]
+    expected = cudaintosh.rewrite.SDPA if sdpa else cudaintosh.rewrite.ATTENTION_SOFTMAX
+    assert [p for p, _ in cudaintosh.report(fast).replaced] == [expected]
 
 
 def test_mask_that_is_not_causal_falls_back_to_pytorch():
@@ -106,7 +106,7 @@ def test_mask_that_is_not_causal_falls_back_to_pytorch():
     plain = NanoGPTAttention().to("mps")
     window = torch.tril(torch.ones(32, 32)) - torch.tril(torch.ones(32, 32), diagonal=-4)
     plain.bias.copy_(window.view(1, 1, 32, 32))
-    fast = cudintosh.optimize(NanoGPTAttention().to("mps"), verbose=False)
+    fast = cudaintosh.optimize(NanoGPTAttention().to("mps"), verbose=False)
     fast.load_state_dict(plain.state_dict(), strict=False)
     fast.bias.copy_(plain.bias)
     x = torch.randn(2, 32, 64, device="mps")
@@ -123,8 +123,8 @@ def test_mask_from_an_input_is_not_rewritten():
     pad = torch.zeros(2, 1, 1, 8, dtype=torch.bool, device="mps")
     pad[..., -2:] = True
     with pytest.warns(UserWarning, match="model unchanged"):
-        cudintosh.optimize(model, verbose=False)(s, pad)
-    assert "padding mask" in str(cudintosh.report(model))
+        cudaintosh.optimize(model, verbose=False)(s, pad)
+    assert "padding mask" in str(cudaintosh.report(model))
 
 
 class SmallMLP(nn.Module):
@@ -142,10 +142,10 @@ def test_model_without_supported_patterns_is_left_unchanged():
     x = torch.randn(8, 16, device="mps")
     ref = model(x)
     with pytest.warns(UserWarning, match="no supported pattern"):
-        out = cudintosh.optimize(model)(x)
+        out = cudaintosh.optimize(model)(x)
     torch.testing.assert_close(out, ref)
     assert "forward" not in model.__dict__  # the wrapper removed itself
-    assert cudintosh.report(model).status.startswith("model unchanged")
+    assert cudaintosh.report(model).status.startswith("model unchanged")
     torch.testing.assert_close(model(x), ref)
 
 
@@ -155,7 +155,7 @@ def test_model_on_the_cpu_is_left_unchanged():
     x = torch.randint(0, 65, (2, 16))
     ref = model(x)[0]
     with pytest.warns(UserWarning, match="model unchanged"):
-        out = cudintosh.optimize(model)(x)[0]
+        out = cudaintosh.optimize(model)(x)[0]
     torch.testing.assert_close(out, ref)
     assert "forward" not in model.__dict__
 
@@ -169,12 +169,12 @@ def test_untraceable_model_is_left_unchanged():
     x = torch.randn(4, 4, device="mps")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        out = cudintosh.optimize(model, verbose=False)(x)
+        out = cudaintosh.optimize(model, verbose=False)(x)
     torch.testing.assert_close(out, x.softmax(-1))
     assert "forward" not in model.__dict__
 
 
 def test_options_turn_patterns_off():
-    model = cudintosh.optimize(tiny_gpt(), gelu=False, verbose=False)
+    model = cudaintosh.optimize(tiny_gpt(), gelu=False, verbose=False)
     model(tokens())
-    assert {p for p, _ in cudintosh.report(model).replaced} == {cudintosh.rewrite.ATTENTION_SOFTMAX}
+    assert {p for p, _ in cudaintosh.report(model).replaced} == {cudaintosh.rewrite.ATTENTION_SOFTMAX}

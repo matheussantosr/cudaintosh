@@ -1,8 +1,8 @@
-"""`cudintosh.optimize(model)`: find the patterns cudintosh has kernels for in a PyTorch model and use the kernels.
+"""`cudaintosh.optimize(model)`: find the patterns cudaintosh has kernels for in a PyTorch model and use the kernels.
 
 How it works. `optimize` wraps `model.forward` with `torch.compile` using a small custom backend, not Inductor.
 TorchDynamo traces the forward into an FX graph (a list of the torch calls it makes, with the shapes, dtypes and
-devices of every tensor); the backend looks for the patterns below, swaps each match for a call to a cudintosh op, and
+devices of every tensor); the backend looks for the patterns below, swaps each match for a call to a cudaintosh op, and
 runs the graph as ordinary eager PyTorch. Code Dynamo cannot trace stays as it was. Autograd works as usual.
 
 Patterns it rewrites, on mps tensors in float32, float16 or bfloat16:
@@ -19,7 +19,7 @@ not fit, or the mask turns out not to be causal, the original PyTorch computatio
 once per mask (and again if the buffer is modified in place), not on every step.
 
 If nothing in the model matches, or Dynamo cannot trace it, the wrapper removes itself after the first forward pass,
-the model is left exactly as it was, and a warning says so. `cudintosh.report(model)` tells you what was found.
+the model is left exactly as it was, and a warning says so. `cudaintosh.report(model)` tells you what was found.
 """
 
 from __future__ import annotations
@@ -35,9 +35,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from cudintosh import ops
-from cudintosh.kernels.metal import supported
-from cudintosh.kernels.softmax import causal_mask
+from cudaintosh import ops
+from cudaintosh.kernels.metal import supported
+from cudaintosh.kernels.softmax import causal_mask
 
 ATTENTION_SOFTMAX = "scale + causal mask + softmax -> fused Metal kernel"
 SDPA = "scaled_dot_product_attention(is_causal=True) -> fused Metal softmax"
@@ -53,7 +53,7 @@ class Report:
     skipped: list[str] = field(default_factory=list)  # near misses, with the reason
 
     def __str__(self) -> str:
-        lines = [f"cudintosh: {self.status}"]
+        lines = [f"cudaintosh: {self.status}"]
         by_pattern = Counter()
         for pattern, _ in self.replaced:
             by_pattern[pattern] += 1
@@ -65,15 +65,15 @@ class Report:
 
 
 def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, verbose: bool = True) -> nn.Module:
-    """Use cudintosh's Metal kernels inside `model` wherever a supported pattern is found. Returns the same model.
+    """Use cudaintosh's Metal kernels inside `model` wherever a supported pattern is found. Returns the same model.
 
     The model is changed in place and its parameters, buffers and state_dict are untouched. Move it to the GPU
     (`model.to("mps")`) before the first forward pass: that is when the patterns are looked for. Set `attention` or
     `gelu` to False to leave that pattern alone; `verbose` prints the report after the first forward pass.
     """
     if not isinstance(model, nn.Module):
-        raise TypeError(f"cudintosh.optimize expects an nn.Module, got {type(model).__name__}")
-    if "forward" in model.__dict__ and hasattr(model, "_cudintosh"):
+        raise TypeError(f"cudaintosh.optimize expects an nn.Module, got {type(model).__name__}")
+    if "forward" in model.__dict__ and hasattr(model, "_cudaintosh"):
         return model  # already optimized and active
 
     report = Report()
@@ -107,13 +107,13 @@ def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, ver
         return out
 
     model.forward = forward
-    model._cudintosh = report
+    model._cudaintosh = report
     return model
 
 
 def report(model: nn.Module) -> Report | None:
     """The Report of a model passed through `optimize`, or None if it was not."""
-    return getattr(model, "_cudintosh", None)
+    return getattr(model, "_cudaintosh", None)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -138,7 +138,7 @@ def fused_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=No
             and supported(q) and q.dim() >= 2 and q.dtype == k.dtype == v.dtype
             and k.device == q.device and v.device == q.device
             and q.shape[:-1] == k.shape[:-1] and k.shape[:-1] == v.shape[:-1]):
-        # PyTorch's is_causal aligns the mask to the top-left corner, cudintosh's to the bottom-right; with Tq == Tk
+        # PyTorch's is_causal aligns the mask to the top-left corner, cudaintosh's to the bottom-right; with Tq == Tk
         # (checked above through the shapes) they are the same mask.
         return ops.causal_attention(q, k, v, scale)
     return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal,

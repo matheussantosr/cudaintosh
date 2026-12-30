@@ -1,7 +1,7 @@
 """Draw the README charts from benchmark JSON files, as SVG, with the standard library only.
 
-    python -m cudintosh.plots                                  # docs/data/*.json -> docs/images/*.svg
-    python -m cudintosh.plots --bench runs/bench-....json --out-dir my-charts
+    python -m cudaintosh.plots                                  # docs/data/*.json -> docs/images/*.svg
+    python -m cudaintosh.plots --bench runs/bench-....json --out-dir my-charts
 
 Each chart is written twice, `<name>-light.svg` and `<name>-dark.svg`, with a transparent background, so a README can
 pick the right one with <picture> on GitHub's light and dark themes.
@@ -28,7 +28,7 @@ FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-se
 
 LABELS = {
     "mps": "PyTorch (mps)",
-    "cudintosh": "cudintosh",
+    "cudaintosh": "cudaintosh",
     "mps-sdpa": "PyTorch (mps), SDPA",
     "mlx": "MLX",
     "mlx-compiled": "MLX, mx.compile",
@@ -77,7 +77,7 @@ def _conditions(machine: dict, date: str | None) -> str:
 
 
 def bench_chart(data: dict, theme: str) -> str:
-    """ms per training step for each backend: horizontal bars, fastest on top, cudintosh highlighted."""
+    """ms per training step for each backend: horizontal bars, fastest on top, cudaintosh highlighted."""
     c = THEMES[theme]
     rows = sorted((r for r in data["results"] if "error" not in r), key=lambda r: r["ms_median"])
     base = next((r for r in rows if r["backend"] == "mps"), None)
@@ -92,9 +92,9 @@ def bench_chart(data: dict, theme: str) -> str:
     for i, r in enumerate(rows):
         y = top + i * row_h
         name = r["backend"]
-        color = c["accent"] if name == "cudintosh" else c["base"] if name == "mps" else c["other"]
+        color = c["accent"] if name == "cudaintosh" else c["base"] if name == "mps" else c["other"]
         w = plot_w * r["ms_median"] / vmax
-        weight = 600 if name == "cudintosh" else 400
+        weight = 600 if name == "cudaintosh" else 400
         body.append(_text(left - 12, y + 17, LABELS.get(name, name), c["text"], 13, "end", weight))
         body.append(_bar_h(left, y + 4, w, row_h - 12, color))
         # p10..p90 whisker: how stable the row was
@@ -123,7 +123,7 @@ def sweep_chart(data: dict, theme: str) -> str:
     rows = data["rows"]
     width, left, top, plot_h, bottom = 760, 46, 84, 230, 56
     height = top + plot_h + bottom
-    speedups = [r["torch_ms"] / r["cudintosh_ms"] for r in rows]
+    speedups = [r["torch_ms"] / r["cudaintosh_ms"] for r in rows]
     vmax = max(5.0, max(speedups) * 1.15)
     plot_w = width - left - 10
     slot = plot_w / len(rows)
@@ -148,16 +148,16 @@ def sweep_chart(data: dict, theme: str) -> str:
         body.append(_bar_v(cx - bar_w / 2, y, bar_w, top + plot_h - y, c["accent"]))
         body.append(_text(cx, y - 8, f"{s:.1f}x", c["text"], 14, "middle", 600))
         body.append(_text(cx, top + plot_h + 20, f"T = {r['context']}", c["text"], 13, "middle"))
-    note = "context length T; PyTorch time / cudintosh time, the two timed alternately; dashed line = same speed"
+    note = "context length T; PyTorch time / cudaintosh time, the two timed alternately; dashed line = same speed"
     body.append(_text(left, height - 6, note, c["muted"], 12))
     return _svg(width, height, body, title)
 
 
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--bench", type=Path, default=DATA_DIR / "bench.json", help="output of python -m cudintosh.bench")
+    p.add_argument("--bench", type=Path, default=DATA_DIR / "bench.json", help="output of python -m cudaintosh.bench")
     p.add_argument("--sweep", type=Path, default=DATA_DIR / "softmax-sweep.json",
-                   help="output of python -m cudintosh.opbench sweep")
+                   help="output of python -m cudaintosh.opbench sweep")
     p.add_argument("--out-dir", type=Path, default=IMAGES_DIR)
     args = p.parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)

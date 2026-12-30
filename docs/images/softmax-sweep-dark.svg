@@ -29,5 +29,5 @@
 <path d="M647.6,314.0 V155.3 Q647.6,151.3 651.6,151.3 H707.6 Q711.6,151.3 711.6,155.3 V314.0 Z" fill="#e76624"/>
 <text x="679.6" y="143.3" fill="#efefef" font-size="14" font-weight="600" text-anchor="middle">3.5x</text>
 <text x="679.6" y="334.0" fill="#efefef" font-size="13" font-weight="400" text-anchor="middle">T = 2048</text>
-<text x="46.0" y="364.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">context length T; PyTorch time / cudintosh time, the two timed alternately; dashed line = same speed</text>
+<text x="46.0" y="364.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="start">context length T; PyTorch time / cudaintosh time, the two timed alternately; dashed line = same speed</text>
 </svg>

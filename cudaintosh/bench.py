@@ -1,7 +1,7 @@
 """Train the same small GPT on PyTorch mps, PyTorch CPU and MLX, and compare time per step and memory.
 
-    python -m cudintosh.bench                      # all backends, "small" preset
-    python -m cudintosh.bench --backends mps mlx --steps 200
+    python -m cudaintosh.bench                      # all backends, "small" preset
+    python -m cudaintosh.bench --backends mps mlx --steps 200
 
 Each backend runs in its own process so memory numbers do not leak from one run into the next.
 """
@@ -17,18 +17,18 @@ import sys
 import time
 from pathlib import Path
 
-from cudintosh.config import PRESETS, preset
-from cudintosh.thermal import thermal_name, thermal_state
+from cudaintosh.config import PRESETS, preset
+from cudaintosh.thermal import thermal_name, thermal_state
 
 BACKENDS = ["mps", "cpu", "mlx"]
-# PyTorch backends that go through cudintosh.optimize, and the options they pass to it. "cudintosh" is the plain
+# PyTorch backends that go through cudaintosh.optimize, and the options they pass to it. "cudaintosh" is the plain
 # PyTorch model with every pattern switched on; the other two switch on one pattern at a time.
-CUDINTOSH_BACKENDS = {
-    "cudintosh": {},
+CUDAINTOSH_BACKENDS = {
+    "cudaintosh": {},
     "mps-metal-gelu": {"attention": False},
     "mps-fused-softmax": {"gelu": False},
 }
-EXTRA_BACKENDS = ["cudintosh", "mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu", "mps-fused-softmax"]
+EXTRA_BACKENDS = ["cudaintosh", "mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu", "mps-fused-softmax"]
 RUNS_DIR = Path("runs")  # relative to where you run the bench, so the JSON is easy to find
 
 
@@ -53,7 +53,7 @@ def versions() -> dict:
 
 
 def run_worker(backend: str, args) -> dict:
-    from cudintosh import data, train
+    from cudaintosh import data, train
 
     ds = data.load()
     cfg = preset(args.preset, vocab_size=ds.vocab_size, batch_size=args.batch_size, block_size=args.block_size)
@@ -62,7 +62,7 @@ def run_worker(backend: str, args) -> dict:
     else:
         device = "cpu" if backend == "cpu" else "mps"
         gen = train.train_torch(cfg, ds, args.steps, device=device, sdpa=backend == "mps-sdpa",
-                                cudintosh=CUDINTOSH_BACKENDS.get(backend))
+                                cudaintosh=CUDAINTOSH_BACKENDS.get(backend))
 
     records = []
     params = None
@@ -160,7 +160,7 @@ def main(argv=None) -> None:
         print(json.dumps(run_worker(args.worker, args)))
         return
 
-    from cudintosh.data import download
+    from cudaintosh.data import download
 
     download()
     cfg = preset(args.preset, batch_size=args.batch_size, block_size=args.block_size)
@@ -173,7 +173,7 @@ def main(argv=None) -> None:
     results = []
     for backend in args.backends:
         steps = args.cpu_steps if backend == "cpu" else args.steps
-        cmd = [sys.executable, "-m", "cudintosh.bench", "--worker", backend, "--preset", args.preset,
+        cmd = [sys.executable, "-m", "cudaintosh.bench", "--worker", backend, "--preset", args.preset,
                "--steps", str(steps), "--warmup", str(min(args.warmup, steps // 2))]
         if args.batch_size:
             cmd += ["--batch-size", str(args.batch_size)]

@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cudintosh"
+name = "cudaintosh"
 version = "0.1.0"
 description = "Metal kernels that make PyTorch training faster on Apple Silicon Macs. CUDA for the Macintosh, sort of."
 readme = "README.md"
@@ -31,12 +31,12 @@ mlx = ["mlx"]
 dev = ["pytest"]
 
 [project.urls]
-Homepage = "https://github.com/matheussantosr/cudintosh"
-Repository = "https://github.com/matheussantosr/cudintosh"
-Issues = "https://github.com/matheussantosr/cudintosh/issues"
+Homepage = "https://github.com/matheussantosr/cudaintosh"
+Repository = "https://github.com/matheussantosr/cudaintosh"
+Issues = "https://github.com/matheussantosr/cudaintosh/issues"
 
 [tool.setuptools.packages.find]
-include = ["cudintosh*"]
+include = ["cudaintosh*"]
 
 [tool.setuptools.package-data]
-cudintosh = ["dashboard/*.html"]
+cudaintosh = ["dashboard/*.html"]

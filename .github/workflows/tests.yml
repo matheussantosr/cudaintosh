@@ -28,4 +28,4 @@ jobs:
       - name: Tests
         run: python -m pytest tests -v
       - name: Charts still build
-        run: python -m cudintosh.plots --out-dir /tmp/charts
+        run: python -m cudaintosh.plots --out-dir /tmp/charts

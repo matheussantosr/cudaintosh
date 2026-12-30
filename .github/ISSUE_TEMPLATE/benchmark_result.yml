@@ -1,5 +1,5 @@
 name: Benchmark result
-description: Share the numbers from `python -m cudintosh.bench` on your Mac
+description: Share the numbers from `python -m cudaintosh.bench` on your Mac
 title: "[bench] <your Mac, e.g. M3 Max 40-core GPU 64 GB>"
 labels: [benchmark]
 body:
@@ -10,7 +10,7 @@ body:
         Close other GPU-heavy apps (browsers with video or WebGL, games) and plug in the power adapter before running.
 
         ```sh
-        python -m cudintosh.bench --backends mps cudintosh mlx mlx-compiled mps-sdpa cpu --cooldown 60
+        python -m cudaintosh.bench --backends mps cudaintosh mlx mlx-compiled mps-sdpa cpu --cooldown 60
         ```
   - type: input
     id: mac

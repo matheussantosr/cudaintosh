@@ -1,10 +1,10 @@
-"""The cudintosh ops, for calling the kernels directly from your own model code.
+"""The cudaintosh ops, for calling the kernels directly from your own model code.
 
 Each op runs the Metal kernel when the tensor is on the Apple GPU (mps) in float32, float16 or bfloat16, and falls
 back to the plain PyTorch computation otherwise (CPU, CUDA, float64...), so a model written with them still runs
 anywhere. All of them support autograd.
 
-    import cudintosh.ops as cops
+    import cudaintosh.ops as cops
 
     y = cops.causal_attention(q, k, v)          # q, k, v: (batch, heads, T, head_dim)
     p = cops.causal_softmax(q @ k.transpose(-2, -1), scale=q.size(-1) ** -0.5)
@@ -16,10 +16,10 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from cudintosh.kernels.gelu import gelu as metal_gelu
-from cudintosh.kernels.metal import supported
-from cudintosh.kernels.softmax import causal_softmax as metal_causal_softmax
-from cudintosh.kernels.softmax import causal_softmax_reference
+from cudaintosh.kernels.gelu import gelu as metal_gelu
+from cudaintosh.kernels.metal import supported
+from cudaintosh.kernels.softmax import causal_softmax as metal_causal_softmax
+from cudaintosh.kernels.softmax import causal_softmax_reference
 
 __all__ = ["causal_attention", "causal_softmax", "gelu"]
 

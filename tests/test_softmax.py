@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from cudintosh.kernels.softmax import causal_softmax, causal_softmax_reference
+from cudaintosh.kernels.softmax import causal_softmax, causal_softmax_reference
 
 pytestmark = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple Silicon GPU")
 

@@ -24,7 +24,7 @@ def supported(x: torch.Tensor) -> bool:
 def check(x: torch.Tensor, op: str) -> str:
     """Raise a clear error if `x` cannot go to a Metal kernel; return the dtype suffix of the kernel name."""
     if x.device.type != "mps":
-        raise ValueError(f"cudintosh {op} needs a tensor on the mps device, got {x.device}")
+        raise ValueError(f"cudaintosh {op} needs a tensor on the mps device, got {x.device}")
     if x.dtype not in DTYPE_SUFFIX:
-        raise TypeError(f"cudintosh {op} supports float32, float16 and bfloat16, got {x.dtype}")
+        raise TypeError(f"cudaintosh {op} supports float32, float16 and bfloat16, got {x.dtype}")
     return DTYPE_SUFFIX[x.dtype]

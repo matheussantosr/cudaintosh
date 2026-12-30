@@ -1,7 +1,7 @@
 """Find where a PyTorch mps training step spends its time, and which ops touch the CPU.
 
-    python -m cudintosh.profile                 # small preset
-    python -m cudintosh.profile --steps 5 --trace traces/mps.json
+    python -m cudaintosh.profile                 # small preset
+    python -m cudaintosh.profile --steps 5 --trace traces/mps.json
 
 Two views:
 
@@ -31,10 +31,10 @@ import torch  # noqa: E402
 from torch.utils._python_dispatch import TorchDispatchMode  # noqa: E402
 from torch.utils._pytree import tree_flatten  # noqa: E402
 
-from cudintosh import data  # noqa: E402
-from cudintosh.config import PRESETS, preset  # noqa: E402
-from cudintosh.data import Batches  # noqa: E402
-from cudintosh.models.torch_gpt import GPT  # noqa: E402
+from cudaintosh import data  # noqa: E402
+from cudaintosh.config import PRESETS, preset  # noqa: E402
+from cudaintosh.data import Batches  # noqa: E402
+from cudaintosh.models.torch_gpt import GPT  # noqa: E402
 
 # Ops that only change metadata (views) and launch no GPU work.
 VIEW_OPS = {
