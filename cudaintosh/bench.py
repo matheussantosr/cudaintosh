@@ -118,6 +118,47 @@ def run_worker(backend: str, args) -> dict:
     }
 
 
+def run_lockstep(backends: list[str], args) -> list[dict]:
+    """PyTorch backends in one process, one step each in turn (order flipped every step), so they share conditions.
+
+    Time only: the models live in the same process, so their memory numbers would mix and are not reported. Each
+    backend gets `speedup_vs_<first>`, the median over neighbouring step pairs of first-backend ms / this backend's ms.
+    """
+    import numpy as np
+
+    from cudaintosh import data, train
+
+    ds = data.load()
+    cfg = preset(args.preset, vocab_size=ds.vocab_size, batch_size=args.batch_size, block_size=args.block_size)
+    gens = {b: train.train_torch(cfg, ds, args.steps, sdpa=b == "mps-sdpa", cudaintosh=CUDAINTOSH_BACKENDS.get(b),
+                                 optimizer=OPTIMIZERS.get(b, "torch")) for b in backends}
+    params = {b: next(g)["params"] for b, g in gens.items()}
+    records: dict[str, list] = {b: [] for b in backends}
+    for step in range(args.steps):
+        for b in (backends if step % 2 == 0 else list(reversed(backends))):
+            r = next(gens[b])
+            r["thermal"] = thermal_state()
+            records[b].append(r)
+    results = []
+    for b in backends:
+        recs = records[b]
+        summary = train.summarize(recs, args.warmup, cfg.batch_size * cfg.block_size)
+        results.append({"backend": b, "config": cfg.as_dict(), "params": params[b],
+                        "tokens_per_step": cfg.batch_size * cfg.block_size, **summary, "peak_rss_bytes": 0,
+                        "nominal_share": sum(r["thermal"] == 0 for r in recs[args.warmup:])
+                        / max(1, len(recs) - args.warmup),
+                        "losses": [r["loss"] for r in recs], "ms": [r["ms"] for r in recs],
+                        "thermal": [r["thermal"] for r in recs], "lockstep": True})
+    base = results[0]
+    for r in results[1:]:
+        pairs = [x / y for x, y in zip(base["ms"][args.warmup:], r["ms"][args.warmup:])]
+        r["speedup_vs_" + base["backend"]] = float(np.median(pairs))
+        r["pair_speedups"] = pairs
+        print(f"{r['backend']}: {np.median(pairs):.3f}x vs {base['backend']} (median of {len(pairs)} step pairs, "
+              f"p10 {np.percentile(pairs, 10):.3f}x, p90 {np.percentile(pairs, 90):.3f}x)")
+    return results
+
+
 def wait_cool(max_s: float) -> None:
     t0 = time.time()
     if thermal_state() > 0 and max_s > 0:
@@ -187,6 +228,8 @@ def main(argv=None) -> None:
     p.add_argument("--out", type=Path, help="where to save the JSON results (default: runs/bench-<time>.json)")
     p.add_argument("--merge", nargs="+", type=Path, metavar="FILE",
                    help="instead of running, merge result files (one backend each, say) into --out")
+    p.add_argument("--lockstep", action="store_true",
+                   help="PyTorch backends only: run them in one process, one step each in turn (time only, no memory)")
     p.add_argument("--worker", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
 
@@ -208,7 +251,13 @@ def main(argv=None) -> None:
           f"block {cfg.block_size}, batch {cfg.batch_size}\n")
 
     results = []
-    for backend in args.backends:
+    if args.lockstep:
+        wait_cool(args.cooldown)
+        print(f"lockstep: {', '.join(args.backends)} ({args.steps} steps each, thermal state {thermal_name()})")
+        results = run_lockstep(args.backends, args)
+        for r in results:
+            r["date"] = time.strftime("%Y-%m-%d %H:%M")
+    for backend in ([] if args.lockstep else args.backends):
         steps = args.cpu_steps if backend == "cpu" else args.steps
         cmd = [sys.executable, "-m", "cudaintosh.bench", "--worker", backend, "--preset", args.preset,
                "--steps", str(steps), "--warmup", str(min(args.warmup, steps // 2))]
