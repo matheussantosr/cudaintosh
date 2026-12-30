@@ -365,7 +365,8 @@ def main(argv=None) -> None:
             out = args.out_dir / f"{f.stem}-{theme}.svg"
             out.write_text(attention_chart(data, theme))
             print(f"wrote {out}")
-    for name, path, draw in [("bench", args.bench, bench_chart), ("softmax-sweep", args.sweep, sweep_chart)]:
+    for name, path, draw in [("bench", args.bench, bench_chart), ("softmax-sweep", args.sweep, sweep_chart),
+                             ("bench-lockstep", args.bench.with_name("bench-lockstep.json"), bench_chart)]:
         if not path.exists():
             print(f"skipped {name}: {path} not found")
             continue
