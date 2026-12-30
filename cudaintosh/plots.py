@@ -222,7 +222,8 @@ def memory_chart(files: list[dict], theme: str) -> str:
     rows = []
     for d in files:
         best = {r["backend"]: r for r in d["results"]}
-        if "sdpa" not in best or "cudaintosh" not in best:
+        best.setdefault("cudaintosh", best.get("cudaintosh-adamw"))  # optimize() + cudaintosh.AdamW
+        if "sdpa" not in best or not best["cudaintosh"]:
             continue
         what = "sequence length, batch 1" if d["mode"] == "seq" else f"batch size at {d['seq']} tokens"
         setting = f"{_short(d['model'])}, {d['dtype']}" + (", checkpointing" if d.get("checkpointing") else "")
@@ -258,57 +259,73 @@ def memory_chart(files: list[dict], theme: str) -> str:
     return _svg(width, height, body, title)
 
 
-def speed_chart(data: dict, theme: str) -> str:
-    """Tokens per second of a full training step at a few lengths: PyTorch SDPA against cudaintosh."""
-    c = THEMES[theme]
-    by_len: dict[int, dict] = {}
-    for r in data["results"]:
-        if r.get("ok"):
+OURS = ("cudaintosh-adamw", "cudaintosh")  # the full cudaintosh path first: optimize() + cudaintosh.AdamW
+
+
+def _throttled(*results) -> bool:
+    return any(max(r.get("thermal") or [0]) > 0 for r in results if r)
+
+
+def e2e_rows(files: list[dict]) -> list[dict]:
+    """One row per (model, dtype, batch, length) measured with PyTorch and with cudaintosh, from memory speed files."""
+    rows = []
+    for d in files:
+        by_len: dict[int, dict] = {}
+        for r in d["results"]:
             by_len.setdefault(r["seq"], {})[r["backend"]] = r
-    lengths = sorted(n for n, v in by_len.items() if "sdpa" in v and "cudaintosh" in v)
-    width, left, top, plot_h, bottom = 760, 60, 84, 220, 58
-    height = top + plot_h + bottom
-    vmax = max(max(v["tokens_per_s"] for v in by_len[n].values()) for n in lengths) * 1.2
-    plot_w = width - left - 10
-    slot = plot_w / max(1, len(lengths))
-    bar_w = min(48, slot * 0.25)
-    title = f"Training throughput, {_short(data['model'])} (higher is better)"
-    sub = (_conditions(data["machine"], data.get("date"), dtype=data.get("dtype"), mlx=False)
-           + f" · batch {data['batch']}" + (" · checkpointing" if data.get("checkpointing") else ""))
-    body = [_text(0, 22, title, c["text"], 16, weight=600), _text(0, 44, sub, c["muted"], 12.5)]
+        for n in sorted(by_len):
+            v = by_len[n]
+            ours = next((v[k] for k in OURS if k in v), None)
+            base = v.get("sdpa")
+            if not ours or not base or not ours.get("ok"):
+                continue
+            rows.append({"model": _short(d["model"]), "dtype": d["dtype"], "batch": d["batch"], "seq": n, "base": base,
+                         "ours": ours, "speedup": (ours["tokens_per_s"] / base["tokens_per_s"]) if base.get("ok")
+                         else None, "throttled": _throttled(base, ours)})
+    return rows
 
-    def y_of(v):
-        return top + plot_h * (1 - v / vmax)
 
-    step = 10 ** max(0, len(str(int(vmax / 4))) - 1)
-    tick = max(step, round(vmax / 4 / step) * step)
-    for k in range(0, int(vmax / tick) + 1):
-        y = y_of(k * tick)
-        body.append(f'<line x1="{left}" x2="{width - 10}" y1="{y:.1f}" y2="{y:.1f}" stroke="{c["grid"]}"/>')
-        body.append(_text(left - 8, y + 4, f"{k * tick:,}", c["muted"], 12, "end"))
-    series = [("sdpa", "PyTorch (SDPA, AdamW)", c["base"]), ("cudaintosh", "cudaintosh.optimize", c["other"]),
-              ("cudaintosh-adamw", "+ cudaintosh.AdamW", c["accent"])]
-    series = [s for s in series if all(s[0] in by_len[n] for n in lengths)]
-    group = len(series) * (bar_w + 4)
-    for i, n in enumerate(lengths):
-        cx = left + slot * (i + 0.5)
-        for j, (key, _, color) in enumerate(series):
-            r = by_len[n][key]
-            x = cx - group / 2 + j * (bar_w + 4)
-            y = y_of(r["tokens_per_s"])
-            body.append(_bar_v(x, y, bar_w, top + plot_h - y, color))
-            body.append(_text(x + bar_w / 2, y - 6, f"{r['tokens_per_s']:,.0f}", c["text"], 12, "middle"))
-        body.append(_text(cx, top + plot_h + 20, f"{n:,} tokens", c["text"], 13, "middle"))
-        best = by_len[n][series[-1][0]]
-        body.append(_text(cx, top + plot_h + 37, f"{best['tokens_per_s'] / by_len[n]['sdpa']['tokens_per_s']:.2f}x",
-                          c["muted"], 12, "middle"))
-    legend_y = height - 6
-    x = left
-    for _, label, color in series:
-        body.append(f'<rect x="{x}" y="{legend_y - 10}" width="10" height="10" fill="{color}"/>')
-        body.append(_text(x + 15, legend_y, label, c["text"], 12))
-        x += 30 + 6.6 * len(label)
-    body.append(_text(x, legend_y, "tokens/s, median; ratio of the last bar", c["muted"], 12))
+def e2e_chart(files: list[dict], theme: str) -> str:
+    """Full training step, cudaintosh against plain PyTorch: one horizontal bar (tokens/s ratio) per setting."""
+    c = THEMES[theme]
+    rows = e2e_rows(files)
+    width, left, right, top, row_h = 760, 300, 190, 78, 26
+    height = top + row_h * len(rows) + 64
+    plot_w = width - left - right
+    vmax = max([r["speedup"] or 1 for r in rows] + [1.5]) * 1.08
+    title = "Full training step, cudaintosh vs PyTorch (higher is better)"
+    machine = files[0]["machine"] if files else {}
+    dates = sorted({f["date"] for f in files})
+    body = [_text(0, 22, title, c["text"], 16, weight=600),
+            _text(0, 44, _conditions(machine, dates[-1] if dates else None, dtype=None, mlx=False), c["muted"], 12.5)]
+    x1 = left + plot_w / vmax
+    body.append(f'<line x1="{x1:.1f}" x2="{x1:.1f}" y1="{top - 6}" y2="{top + row_h * len(rows)}" '
+                f'stroke="{c["grid"]}" stroke-width="1.5" stroke-dasharray="4 4"/>')
+    body.append(_text(x1, top - 10, "1x", c["muted"], 11.5, "middle"))
+    previous = None
+    for i, r in enumerate(rows):
+        y = top + i * row_h
+        group = (r["model"], r["dtype"], r["batch"])
+        label = (f"{r['model']} · {r['dtype']} · batch {r['batch']} · " if group != previous else "") + f"{r['seq']:,}"
+        previous = group
+        body.append(_text(left - 10, y + 15, label, c["text"], 12.5, "end", 600 if label[0] != str(r["seq"])[0] else 400))
+        if r["speedup"] is None:
+            body.append(_text(left + 4, y + 15, "PyTorch: out of memory · cudaintosh: "
+                              f"{r['ours']['tokens_per_s']:,.0f} tok/s", c["accent"], 12.5, weight=600))
+            continue
+        w = plot_w * r["speedup"] / vmax
+        body.append(_bar_h(left, y + 4, w, row_h - 9, c["accent"] if not r["throttled"] else c["other"]))
+        text = _text(left + w + 8, y + 15, f"{r['speedup']:.2f}x", c["text"], 12.5, weight=600)
+        extra = f" {r['base']['tokens_per_s']:,.0f} → {r['ours']['tokens_per_s']:,.0f} tok/s"
+        if r["throttled"]:
+            extra += " · throttled"
+        body.append(text.replace("</text>", f'<tspan fill="{c["muted"]}" font-size="11.5" font-weight="400">{escape(extra)}'
+                                            "</tspan></text>"))
+    foot = top + row_h * len(rows) + 18
+    body.append(_text(0, foot, "tokens/s of a full step (forward, backward, AdamW) on random tokens, median; PyTorch = "
+                      "SDPA + torch.optim.AdamW;", c["muted"], 12))
+    body.append(_text(0, foot + 16, "cudaintosh = optimize() + cudaintosh.AdamW; grey bar = the Mac was throttled "
+                      "during the run; row label ending = tokens per sequence", c["muted"], 12))
     return _svg(width, height, body, title)
 
 
@@ -334,13 +351,13 @@ def main(argv=None) -> None:
             out.write_text(memory_chart(files, theme))
             print(f"wrote {out}")
     speed = args.speed if args.speed is not None else sorted(DATA_DIR.glob("memory-speed-*.json"))
-    for f in speed:
-        data = json.loads(f.read_text())
-        name = "speed-" + _short(data["model"]).lower()
-        for theme in THEMES:
-            out = args.out_dir / f"{name}-{theme}.svg"
-            out.write_text(speed_chart(data, theme))
-            print(f"wrote {out}")
+    if speed:
+        files = [json.loads(f.read_text()) for f in speed]
+        if e2e_rows(files):
+            for theme in THEMES:
+                out = args.out_dir / f"e2e-{theme}.svg"
+                out.write_text(e2e_chart(files, theme))
+                print(f"wrote {out}")
     attention = args.attention if args.attention is not None else sorted(DATA_DIR.glob("attention-*.json"))
     for f in attention:
         data = json.loads(f.read_text())
