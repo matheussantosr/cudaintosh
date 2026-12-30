@@ -29,7 +29,7 @@ CUDINTOSH_BACKENDS = {
     "mps-fused-softmax": {"gelu": False},
 }
 EXTRA_BACKENDS = ["cudintosh", "mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu", "mps-fused-softmax"]
-RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
+RUNS_DIR = Path("runs")  # relative to where you run the bench, so the JSON is easy to find
 
 
 def versions() -> dict:

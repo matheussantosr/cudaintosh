@@ -5,6 +5,7 @@ The batches come from numpy so every backend (PyTorch on mps, PyTorch on CPU, ML
 
 from __future__ import annotations
 
+import os
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,19 @@ from pathlib import Path
 import numpy as np
 
 URL = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+
+
+def _default_data_dir() -> Path:
+    """$CUDINTOSH_DATA if set; data/ in a source checkout; ~/.cache/cudintosh for an installed package."""
+    if "CUDINTOSH_DATA" in os.environ:
+        return Path(os.environ["CUDINTOSH_DATA"])
+    repo = Path(__file__).resolve().parent.parent
+    if (repo / "pyproject.toml").exists():
+        return repo / "data"
+    return Path.home() / ".cache" / "cudintosh"
+
+
+DATA_DIR = _default_data_dir()
 
 
 def download(data_dir: Path = DATA_DIR) -> Path:

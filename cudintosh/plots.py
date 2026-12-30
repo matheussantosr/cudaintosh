@@ -14,9 +14,9 @@ import json
 from html import escape
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "docs" / "data"
-IMAGES_DIR = ROOT / "docs" / "images"
+# Relative to the current directory: run it from the root of the repo.
+DATA_DIR = Path("docs") / "data"
+IMAGES_DIR = Path("docs") / "images"
 
 THEMES = {
     "light": {"text": "#191919", "muted": "#666666", "grid": "#d9d9d9", "accent": "#f47230", "base": "#257de0",
