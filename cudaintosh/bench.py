@@ -2,8 +2,12 @@
 
     python -m cudaintosh.bench                      # all backends, "small" preset
     python -m cudaintosh.bench --backends mps mlx --steps 200
+    python -m cudaintosh.bench --backends mlx --out runs/mlx.json     # one backend at a time, when the Mac is cool
+    python -m cudaintosh.bench --merge runs/mps.json runs/mlx.json --out docs/data/bench.json
 
-Each backend runs in its own process so memory numbers do not leak from one run into the next.
+Each backend runs in its own process so memory numbers do not leak from one run into the next. A fanless Mac slows
+down after two or three backends in a row, so for numbers you want to publish, run one backend per command with a
+pause in between and merge the files: the merged file keeps each result's own date and thermal record.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ import time
 from pathlib import Path
 
 from cudaintosh.config import PRESETS, preset
-from cudaintosh.thermal import thermal_name, thermal_state
+from cudaintosh.thermal import STATES, thermal_name, thermal_state
 
 BACKENDS = ["mps", "cpu", "mlx"]
 # PyTorch backends that go through cudaintosh.optimize, and the options they pass to it. "cudaintosh" is the plain
@@ -141,6 +145,28 @@ def print_table(results: list[dict]) -> None:
         )
 
 
+def merge(files: list[Path], out: Path) -> None:
+    """Merge bench result files into one. The same backend in two files is an error: pick one run."""
+    data = [json.loads(f.read_text()) for f in files]
+    presets = {d["preset"] for d in data}
+    if len(presets) != 1:
+        raise SystemExit(f"cannot merge results of different presets: {sorted(presets)}")
+    results, seen = [], {}
+    for f, d in zip(files, data):
+        for r in d["results"]:
+            if r["backend"] in seen:
+                raise SystemExit(f"{r['backend']} is in both {seen[r['backend']]} and {f}")
+            seen[r["backend"]] = f
+            r.setdefault("date", d["date"])
+            results.append(r)
+    merged = {"machine": data[0]["machine"], "date": max(d["date"] for d in data), "preset": data[0]["preset"],
+              "merged_from": [str(f) for f in files], "results": results}
+    print_table(results)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(merged, indent=1))
+    print(f"\nsaved {out}")
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--backends", nargs="+", default=BACKENDS, choices=BACKENDS + EXTRA_BACKENDS)
@@ -153,11 +179,16 @@ def main(argv=None) -> None:
     p.add_argument("--cooldown", type=float, default=30,
                    help="before each backend, wait up to this many seconds for the thermal state to return to nominal")
     p.add_argument("--out", type=Path, help="where to save the JSON results (default: runs/bench-<time>.json)")
+    p.add_argument("--merge", nargs="+", type=Path, metavar="FILE",
+                   help="instead of running, merge result files (one backend each, say) into --out")
     p.add_argument("--worker", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
 
     if args.worker:
         print(json.dumps(run_worker(args.worker, args)))
+        return
+    if args.merge:
+        merge(args.merge, args.out or RUNS_DIR / f"bench-merged-{time.strftime('%Y%m%d-%H%M%S')}.json")
         return
 
     from cudaintosh.data import download
@@ -180,19 +211,23 @@ def main(argv=None) -> None:
         if args.block_size:
             cmd += ["--block-size", str(args.block_size)]
         wait_cool(args.cooldown)
-        print(f"running {backend} ({steps} steps, thermal state {thermal_name()})", flush=True)
+        state_before = thermal_name()
+        print(f"running {backend} ({steps} steps, thermal state {state_before})", flush=True)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
         if proc.returncode != 0:
             results.append({"backend": backend, "error": f"exit code {proc.returncode}"})
             continue
-        results.append(json.loads(proc.stdout.strip().splitlines()[-1]))
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        result["date"] = time.strftime("%Y-%m-%d %H:%M")
+        result["thermal_before"] = state_before
+        results.append(result)
 
     print()
     print_table(results)
     out = args.out or RUNS_DIR / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"machine": info, "date": time.strftime("%Y-%m-%d"), "preset": args.preset,
-                               "results": results}, indent=1))
+                               "thermal_levels": STATES, "results": results}, indent=1))
     print(f"\nsaved {out}")
 
 
