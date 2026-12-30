@@ -48,7 +48,7 @@ def versions() -> dict:
         out["ram_gb"] = round(int(_sysctl("hw.memsize")) / 2**30)
     except Exception:
         pass
-    for mod in ("torch", "mlx.core", "numpy"):
+    for mod in ("torch", "mlx.core", "numpy", "transformers"):
         try:
             out[mod.split(".")[0]] = __import__(mod, fromlist=["__version__"]).__version__
         except Exception:
