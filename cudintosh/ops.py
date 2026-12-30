@@ -16,9 +16,10 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from cudintosh.kernels import gelu as _gelu
-from cudintosh.kernels import softmax as _softmax
+from cudintosh.kernels.gelu import gelu as metal_gelu
 from cudintosh.kernels.metal import supported
+from cudintosh.kernels.softmax import causal_softmax as metal_causal_softmax
+from cudintosh.kernels.softmax import causal_softmax_reference
 
 __all__ = ["causal_attention", "causal_softmax", "gelu"]
 
@@ -26,7 +27,7 @@ __all__ = ["causal_attention", "causal_softmax", "gelu"]
 def gelu(x: torch.Tensor) -> torch.Tensor:
     """Exact GELU, the same as F.gelu(x) (approximate="none")."""
     if supported(x):
-        return _gelu.gelu(x)
+        return metal_gelu(x)
     return F.gelu(x)
 
 
@@ -40,8 +41,8 @@ def causal_softmax(scores: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     if tk < tq:
         raise ValueError(f"causal softmax needs Tk >= Tq, got Tq={tq}, Tk={tk}")
     if supported(scores):
-        return _softmax.causal_softmax(scores, scale)
-    return _softmax.causal_softmax_reference(scores, scale)
+        return metal_causal_softmax(scores, scale)
+    return causal_softmax_reference(scores, scale)
 
 
 def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float | None = None) -> torch.Tensor:

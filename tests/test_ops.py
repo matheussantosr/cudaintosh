@@ -42,3 +42,11 @@ def test_float64_falls_back():
 def test_more_queries_than_keys_is_an_error():
     with pytest.raises(ValueError):
         cops.causal_softmax(torch.randn(1, 1, 8, 4))
+
+
+@needs_mps
+def test_gelu_on_mps_uses_the_kernel_and_matches():
+    x = torch.randn(1000, device="mps", requires_grad=True)
+    out = cops.gelu(x)
+    assert out.grad_fn is not None and "GELUFunction" in type(out.grad_fn).__name__
+    torch.testing.assert_close(out, F.gelu(x))
