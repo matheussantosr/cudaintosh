@@ -7,10 +7,10 @@ on:
 
 jobs:
   test:
-    # macos-14 is Apple Silicon. GitHub's hosted Mac runners are virtual machines and may not expose the GPU to
+    # macos-latest is Apple Silicon. GitHub's hosted Mac runners are virtual machines and may not expose the GPU to
     # PyTorch; when torch.backends.mps.is_available() is False the kernel tests are skipped, not failed, and only the
     # CPU paths run. Run `python -m pytest tests` on a real Mac before merging kernel changes.
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       matrix:
         python-version: ["3.10", "3.12"]
