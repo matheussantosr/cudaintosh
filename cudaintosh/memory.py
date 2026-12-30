@@ -168,11 +168,18 @@ def attempt(args, backend: str, batch: int, seq: int, steps: int, warmup: int) -
     return result
 
 
+def hottest(r: dict) -> str:
+    """The highest thermal pressure level seen during an attempt's steps ("nominal" for an unthrottled run)."""
+    from cudaintosh.thermal import thermal_name
+
+    return thermal_name(max(r.get("thermal") or [-1]))
+
+
 def describe(r: dict) -> str:
     if r["ok"]:
         return (f"ok   {r['ms_median']:8.0f} ms/step  {r['tokens_per_s']:8.0f} tok/s  "
                 f"peak {r['peak_driver_bytes'] / 2**30:5.2f} GB driver, {r['peak_allocated_bytes'] / 2**30:5.2f} GB "
-                f"tensors" + (f"  FALLBACKS {r['fallbacks']}" if r.get("fallbacks") else ""))
+                f"tensors  thermal {hottest(r)}" + (f"  FALLBACKS {r['fallbacks']}" if r.get("fallbacks") else ""))
     return ("OOM  " if r.get("oom") else "FAIL ") + r.get("error", "")[:140]
 
 
@@ -293,9 +300,9 @@ def cmd_loss(args) -> None:
         else:
             print(f"  {backend:<11} {describe(r)}")
     ok = [r for r in rows if r.get("ok")]
-    if len(ok) == 2:
-        diff = max(abs(a - b) for a, b in zip(ok[0]["losses"], ok[1]["losses"]))
-        print(f"largest difference between the loss curves: {diff:.2e}")
+    for other in ok[1:]:
+        diff = max(abs(a - b) for a, b in zip(ok[0]["losses"], other["losses"]))
+        print(f"largest difference between the {ok[0]['backend']} and {other['backend']} loss curves: {diff:.2e}")
     save(args, "loss", {"model": args.model, "dtype": args.dtype, "checkpointing": args.checkpointing, "batch": args.batch, "seq": args.seq,
                         "steps": args.steps, "results": rows})
 
@@ -319,15 +326,17 @@ def loss_worker_main(args) -> None:
 
     import cudaintosh
     from cudaintosh.data import download
+    from cudaintosh.thermal import thermal_state
 
     torch.manual_seed(0)
     model = load_model(args.model, args.backend, args.dtype, args.checkpointing)
     tok = transformers.AutoTokenizer.from_pretrained(args.model)
     ids = tok(download().read_text()[:400_000], return_tensors="pt").input_ids[0]
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    opt = (cudaintosh.AdamW if args.backend == "cudaintosh-adamw" else torch.optim.AdamW)(model.parameters(), lr=args.lr)
     gen = torch.Generator().manual_seed(1)
-    losses = []
+    losses, thermal = [], []
     for _ in range(args.steps):
+        thermal.append(thermal_state())
         starts = torch.randint(0, len(ids) - args.seq - 1, (args.batch,), generator=gen)
         x = torch.stack([ids[s:s + args.seq] for s in starts]).to("mps")
         loss = model(input_ids=x, labels=x).loss
@@ -336,7 +345,8 @@ def loss_worker_main(args) -> None:
         opt.zero_grad(set_to_none=True)
         losses.append(loss.item())
     report = cudaintosh.report(model)
-    print(json.dumps({"ok": True, "losses": losses, "fallbacks": dict(report.fallbacks) if report else {}}))
+    print(json.dumps({"ok": True, "losses": losses, "thermal": thermal,
+                      "fallbacks": dict(report.fallbacks) if report else {}}))
 
 
 def cmd_merge(args) -> None:
