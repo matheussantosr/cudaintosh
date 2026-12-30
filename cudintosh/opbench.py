@@ -97,14 +97,18 @@ def timeit_pair(ref, ours, iters: int, rounds: int = 7) -> tuple[float, float]:
 def sweep_softmax(dtype: torch.dtype, out: Path | None) -> None:
     """Fused softmax against PyTorch's scale + masked_fill + softmax, forward + backward, at growing context length.
 
-    The number of tokens per batch stays at 8192 (batch x T), as in the small GPT, with 6 heads.
+    The number of tokens per batch stays at 8192 (batch x T), as in the small GPT, with 6 heads. Whole causal attention
+    (head size 64) is timed too: F.scaled_dot_product_attention(is_causal=True) against cudintosh.ops.causal_attention.
     """
+    import torch.nn.functional as F
+
+    from cudintosh.ops import causal_attention
     from cudintosh.bench import versions
     from cudintosh.kernels.softmax import causal_mask, causal_softmax, causal_softmax_reference
     from cudintosh.thermal import thermal_name
 
     rows = []
-    print(f"{'shape':<22}{'torch ms':>10}{'metal ms':>10}{'speedup':>9}  thermal")
+    print(f"{'shape':<22}{'torch ms':>10}{'metal ms':>10}{'speedup':>9}{'sdpa ms':>10}{'cudintosh':>10}  thermal")
     for T in (128, 256, 512, 1024, 2048):
         shape = (8192 // T, 6, T, T)
         s = torch.randn(shape, device="mps", dtype=dtype, requires_grad=True)
@@ -116,15 +120,25 @@ def sweep_softmax(dtype: torch.dtype, out: Path | None) -> None:
             lambda: torch.autograd.grad(causal_softmax(s, scale), s, g),
             iters=max(2, 400 // T),
         )
-        state = thermal_name()
-        rows.append({"shape": list(shape), "context": T, "torch_ms": t_ref, "cudintosh_ms": t_ours, "thermal": state})
-        print(f"{str(shape):<22}{t_ref:>10.3f}{t_ours:>10.3f}{t_ref / t_ours:>8.2f}x  {state}", flush=True)
         del s, g
+        qkv = [torch.randn(shape[0], 6, T, 64, device="mps", dtype=dtype, requires_grad=True) for _ in range(3)]
+        g = torch.randn(shape[0], 6, T, 64, device="mps", dtype=dtype)
+        t_sdpa, t_attn = timeit_pair(
+            lambda: torch.autograd.grad(F.scaled_dot_product_attention(*qkv, is_causal=True), qkv, g),
+            lambda: torch.autograd.grad(causal_attention(*qkv), qkv, g),
+            iters=max(2, 400 // T),
+        )
+        state = thermal_name()
+        rows.append({"shape": list(shape), "context": T, "torch_ms": t_ref, "cudintosh_ms": t_ours,
+                     "sdpa_ms": t_sdpa, "attention_ms": t_attn, "thermal": state})
+        print(f"{str(shape):<22}{t_ref:>10.3f}{t_ours:>10.3f}{t_ref / t_ours:>8.2f}x{t_sdpa:>10.3f}{t_attn:>10.3f}"
+              f"  {state}", flush=True)
+        del qkv, g
         torch.mps.empty_cache()
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)
         meta = {"machine": versions(), "date": time.strftime("%Y-%m-%d"), "dtype": str(dtype).split(".")[-1],
-                "op": "scale + causal mask + softmax, forward + backward"}
+                "op": "scale + causal mask + softmax, forward + backward; attention: SDPA vs causal_attention"}
         out.write_text(json.dumps({**meta, "rows": rows}, indent=1))
         print(f"saved {out}")
 
