@@ -11,7 +11,8 @@ Patterns it rewrites, on mps tensors in float32, float16 or bfloat16:
          att = (q @ k.transpose(-2, -1)) * scale        # or / sqrt(d), or no scale
          att = att.masked_fill(mask, float("-inf"))     # mask built from a buffer such as self.bias[:, :, :T, :T] == 0
          att = F.softmax(att, dim=-1)                   # or torch.softmax / att.softmax
-  2. F.scaled_dot_product_attention(q, k, v, is_causal=True) with no attn_mask and no dropout.
+  2. F.scaled_dot_product_attention(q, k, v, is_causal=True) with no attn_mask and no dropout: blocked attention
+     kernels that never store the T x T matrix (cudaintosh/kernels/flash_attention.py).
   3. GELU: nn.GELU() modules and F.gelu calls with approximate="none" (same speed as PyTorch; see the README).
 
 Every rewrite is checked again when it runs: if the tensors are not on mps, the dtype is not supported, the shapes do
@@ -36,11 +37,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cudaintosh import ops
+from cudaintosh.kernels.flash_attention import flash_attention, why_unsupported
 from cudaintosh.kernels.metal import supported
 from cudaintosh.kernels.softmax import causal_mask
 
 ATTENTION_SOFTMAX = "scale + causal mask + softmax -> fused Metal kernel"
-SDPA = "scaled_dot_product_attention(is_causal=True) -> fused Metal softmax"
+SDPA = "scaled_dot_product_attention(is_causal=True) -> blocked Metal attention"
 GELU = "GELU -> Metal GELU"
 
 
@@ -133,13 +135,21 @@ def fused_attention_softmax(scores, scale_op, scale_value, fill_mask, mask_sourc
 
 
 def fused_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
-    """Replaces F.scaled_dot_product_attention; only the causal, unmasked, no-dropout, Tq == Tk case is fused."""
+    """Replaces F.scaled_dot_product_attention; only the causal, unmasked, no-dropout, Tq == Tk case is changed.
+
+    That case runs the blocked attention kernels (no T x T matrix, forward or backward) when the head dim is one they
+    are compiled for, and the fused softmax between two matmuls otherwise.
+    """
+    if (is_causal and attn_mask is None and dropout_p == 0.0 and q.dim() == 4 and k.dim() == 4
+            and q.size(-2) == k.size(-2) and (enable_gqa or q.size(1) == k.size(1))
+            and why_unsupported(q, k, v) is None):
+        # PyTorch's is_causal aligns the mask to the top-left corner, cudaintosh's to the bottom-right; with Tq == Tk
+        # (checked above) they are the same mask.
+        return flash_attention(q, k, v, causal=True, scale=scale)
     if (is_causal and attn_mask is None and dropout_p == 0.0 and not enable_gqa
             and supported(q) and q.dim() >= 2 and q.dtype == k.dtype == v.dtype
             and k.device == q.device and v.device == q.device
             and q.shape[:-1] == k.shape[:-1] and k.shape[:-1] == v.shape[:-1]):
-        # PyTorch's is_causal aligns the mask to the top-left corner, cudaintosh's to the bottom-right; with Tq == Tk
-        # (checked above through the shapes) they are the same mask.
         return ops.causal_attention(q, k, v, scale)
     return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal,
                                           scale=scale, enable_gqa=enable_gqa)
