@@ -44,7 +44,8 @@ CUDAINTOSH_HF_MODELS=1 python -m pytest tests/test_hf.py -v
 | `cudaintosh/ops.py` | public ops: the kernel on mps, plain PyTorch everywhere else |
 | `cudaintosh/rewrite.py` | `cudaintosh.optimize`: finds patterns in a model's graph and swaps in the ops |
 | `cudaintosh/hf.py` | `cudaintosh.optimize` for Hugging Face models: the attention backend, the fused loss, and the RMSNorm, SwiGLU and RoPE replacements |
-| `cudaintosh/memory.py` | longest context (or batch) that trains, tokens per second, and a loss check, on Hugging Face models |
+| `cudaintosh/memory.py` | longest context (or batch) that trains, tokens per second (PyTorch and cudaintosh in lockstep), and a loss check, on Hugging Face models |
+| `cudaintosh/campaign.py` | every v2 measurement in one resumable command, results into `docs/data/` (see [below](#the-v2-campaign)) |
 | `cudaintosh/bench.py` | full training-step benchmark, one process per backend, with cool-down and thermal tracking |
 | `cudaintosh/opbench.py` | one kernel against the PyTorch ops it replaces (`attention`, `loss`, `layers`, ...), and `attention-tune` for the attention kernels' launch shapes |
 | `cudaintosh/profile.py` | where the GPU time of an mps training step goes, per aten op |
@@ -90,17 +91,43 @@ CUDAINTOSH_HF_MODELS=1 python -m pytest tests/test_hf.py -v
 - Close GPU-heavy apps. A browser tab with video or WebGL can make the GPU several times slower for everyone.
 - Report numbers with their conditions: Mac model, chip, memory, macOS, Python, PyTorch, MLX, dtype and date.
 
+## The v2 campaign
+
+`python -m cudaintosh.campaign` runs every measurement the README reports, one part after another: the ops against
+PyTorch; full training steps of SmolLM2-135M, GPT-2 small and Qwen2.5-0.5B at contexts 512, 1024 and 2048, PyTorch
+(SDPA + `torch.optim.AdamW`) against cudaintosh (`optimize()` + `cudaintosh.AdamW`); a loss check on real text; the
+longest context that trains, with and without gradient checkpointing; and the v1 small GPT. Each part writes one JSON
+file to `docs/data/`; at the end it redraws the charts and prints a summary table.
+
+```sh
+python -m cudaintosh.campaign --dry-run    # the plan, and which parts are done already
+python -m cudaintosh.campaign --quick      # smoke test: tiny runs into runs/campaign-quick/, not results
+python -m cudaintosh.campaign              # the real thing; Ctrl-C at any time and run it again to continue
+python -m cudaintosh.campaign --only speed-gpt2-float32-b1 --redo   # one part again
+```
+
+- **Resumable.** A part whose JSON exists is skipped. A part writes to `<name>.json.partial` and renames it when it
+  finishes, so an interrupted part runs again from the start next time.
+- **Fair on a fanless Mac.** Before each part it waits up to 10 minutes (`--wait`) for the thermal pressure to drop to
+  "moderate" or below, and at "trapping" it waits with no limit. Speed comparisons run in lockstep: one worker
+  process per backend, one training step each in turn with the order flipped every step, and the reported speedup
+  is the median over neighbouring step pairs. Every step's thermal state is saved and the summary marks rows that
+  ran above "moderate" as throttled.
+- **Before you start:** plug the Mac in, put it on a hard surface, quit everything else (browsers, chat apps, editors
+  with language servers, cloud sync), and leave it alone for 15 minutes so it starts cool. Model downloads (about
+  1.8 GB) go to the normal Hugging Face cache on the first run.
+
 ## Submitting benchmark numbers
 
 1. Plug in the power adapter and close other heavy apps.
-2. Run:
+2. Run `python -m cudaintosh.campaign` (v2, see above), or the v1 bench:
 
    ```sh
    python -m cudaintosh.bench --backends mps cudaintosh mlx mlx-compiled mps-sdpa cpu --cooldown 60
    ```
 
 3. Open a [benchmark result issue](https://github.com/matheussantosr/cudaintosh/issues/new?template=benchmark_result.yml),
-   paste the whole output and attach the JSON file it saved in `runs/`.
+   paste the whole output and attach the JSON files (`docs/data/` for the campaign, `runs/` for the bench).
 
 ## Pull requests
 
