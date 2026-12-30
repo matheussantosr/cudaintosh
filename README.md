@@ -76,7 +76,7 @@ If it finds nothing it can speed up, it removes itself, leaves your model exactl
 | pattern in your model | replaced with | effect measured here |
 |---|---|---|
 | `att = (q @ k.transpose(-2, -1)) * scale`<br>`att = att.masked_fill(mask, float("-inf"))`<br>`att = F.softmax(att, dim=-1)`<br>(nanoGPT, "Let's build GPT" and most small GPTs) | one fused Metal kernel for scale + causal mask + softmax, forward and backward | 3.2x to 4.1x on the op, 1.10x on the training step |
-| `F.scaled_dot_product_attention(q, k, v, is_causal=True)`, no mask, no dropout | the same fused kernel between two matmuls | about 1.4x faster than PyTorch's mps SDPA, forward + backward, at every context length from 128 to 2048; uses more memory (see [results](#results)) |
+| `F.scaled_dot_product_attention(q, k, v, is_causal=True)`, no mask, no dropout | the same fused kernel between two matmuls | about 1.4x faster than PyTorch's mps SDPA, forward + backward, at every context length from 128 to 2048, but uses more memory than SDPA (see [results](#results)) |
 | `nn.GELU()` and `F.gelu(x)` (exact form) | Metal GELU | same speed as PyTorch (it's already at memory bandwidth) |
 
 Everything else runs as plain PyTorch. In particular, cudintosh does **not** (yet) touch: attention masks that come
@@ -88,8 +88,8 @@ PyTorch code if anything doesn't fit, so a false match costs speed, not correctn
 How it works: `optimize` wraps your model's `forward` in `torch.compile` with a small custom backend (not Inductor).
 TorchDynamo captures the forward as a graph; cudintosh pattern-matches it, swaps in its ops and runs the graph as
 ordinary eager PyTorch. Your parameters, buffers and `state_dict` are untouched. Two things to know: tracing makes
-the first step slower (by under a second on the benchmark model), and a `copy.deepcopy` of an optimized model shares the wrapped forward, so
-optimize the copy separately.
+the first step slower (by under a second on the benchmark model), and a `copy.deepcopy` of an optimized model
+shares the wrapped forward, so optimize the copy separately.
 
 ### The ops
 
@@ -188,8 +188,8 @@ cudintosh replaces groups of those passes with one Metal kernel. The fused softm
 to one SIMD group (32 GPU threads), reads only the visible half of the causal triangle, computes the max and the sum
 in a single pass with the "online softmax" trick, and writes the probabilities once; the backward is a single pass too.
 The kernels are plain Metal source strings compiled at runtime with `torch.mps.compile_shader`, which ships with
-PyTorch, so installing cudintosh is just `pip install`. Read [`cudintosh/kernels/softmax.py`](cudintosh/kernels/softmax.py),
-it's commented line by line.
+PyTorch, so installing cudintosh is just `pip install`. Read [`cudintosh/kernels/softmax.py`](cudintosh/kernels/softmax.py):
+the thread layout and the online softmax are explained in the comments.
 
 ## Roadmap
 
@@ -213,7 +213,7 @@ python -m cudintosh.bench --backends mps cudintosh mlx mlx-compiled mps-sdpa cpu
 ```
 
 Then open a [benchmark result issue](https://github.com/matheussantosr/cudintosh/issues/new?template=benchmark_result.yml)
-and paste the output. It takes about ten minutes, most of it waiting for the Mac to cool down between backends. Results
+and paste the output. It takes 15 to 20 minutes, most of it waiting for the Mac to cool down between backends. Results
 from M1, M3 and M4 chips, and from Macs with fans, are especially welcome.
 
 Other tools in the repo:
