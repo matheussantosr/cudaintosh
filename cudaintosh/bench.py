@@ -26,13 +26,18 @@ from cudaintosh.thermal import STATES, thermal_name, thermal_state
 
 BACKENDS = ["mps", "cpu", "mlx"]
 # PyTorch backends that go through cudaintosh.optimize, and the options they pass to it. "cudaintosh" is the plain
-# PyTorch model with every pattern switched on; the other two switch on one pattern at a time.
+# PyTorch model with every pattern switched on and cudaintosh.AdamW; "cudaintosh-model" is the same model with
+# PyTorch's default AdamW, to show what the model kernels alone give; the last two switch on one pattern at a time.
 CUDAINTOSH_BACKENDS = {
     "cudaintosh": {},
+    "cudaintosh-model": {},
     "mps-metal-gelu": {"attention": False},
     "mps-fused-softmax": {"gelu": False},
 }
-EXTRA_BACKENDS = ["cudaintosh", "mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-metal-gelu", "mps-fused-softmax"]
+# The optimizer each PyTorch backend uses (default: torch.optim.AdamW with its default implementation).
+OPTIMIZERS = {"cudaintosh": "cudaintosh", "mps-fused-adam": "torch-fused"}
+EXTRA_BACKENDS = ["cudaintosh", "cudaintosh-model", "mps-fused-adam", "mps-sdpa", "mlx-sdpa", "mlx-compiled",
+                  "mps-metal-gelu", "mps-fused-softmax"]
 RUNS_DIR = Path("runs")  # relative to where you run the bench, so the JSON is easy to find
 
 
@@ -66,7 +71,8 @@ def run_worker(backend: str, args) -> dict:
     else:
         device = "cpu" if backend == "cpu" else "mps"
         gen = train.train_torch(cfg, ds, args.steps, device=device, sdpa=backend == "mps-sdpa",
-                                cudaintosh=CUDAINTOSH_BACKENDS.get(backend))
+                                cudaintosh=CUDAINTOSH_BACKENDS.get(backend),
+                                optimizer=OPTIMIZERS.get(backend, "torch"))
 
     records = []
     params = None

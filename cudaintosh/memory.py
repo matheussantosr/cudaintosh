@@ -35,6 +35,8 @@ from pathlib import Path
 
 RUNS_DIR = Path("runs")
 BACKENDS = ["sdpa", "cudaintosh"]
+# "cudaintosh" is cudaintosh.optimize with PyTorch's AdamW; "cudaintosh-adamw" adds cudaintosh.AdamW.
+EXTRA_BACKENDS = ["cudaintosh-adamw", "eager"]
 DEFAULT_MODELS = ["HuggingFaceTB/SmolLM2-135M", "openai-community/gpt2"]
 
 
@@ -60,7 +62,7 @@ def load_model(name: str, backend: str, dtype_name: str, checkpointing: bool = F
     model = transformers.AutoModelForCausalLM.from_pretrained(
         name, config=config, dtype=getattr(torch, dtype_name), attn_implementation="sdpa" if backend != "eager"
         else "eager").to("mps")
-    if backend == "cudaintosh":
+    if backend.startswith("cudaintosh"):
         cudaintosh.optimize(model, verbose=False)
     if checkpointing:
         # Recompute each layer's activations in backward instead of keeping them: the usual way to fit long context.
@@ -86,7 +88,7 @@ def run_attempt(args) -> dict:
 
     torch.manual_seed(0)
     model = load_model(args.model, args.backend, args.dtype, args.checkpointing)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-5)
+    opt = (cudaintosh.AdamW if args.backend == "cudaintosh-adamw" else torch.optim.AdamW)(model.parameters(), lr=1e-5)
     gen = torch.Generator().manual_seed(1)
     vocab = model.config.vocab_size
     peak_alloc = peak_driver = 0
@@ -358,7 +360,7 @@ def main(argv=None) -> None:
 
     def common(s, steps: int, warmup: int):
         s.add_argument("--model", default=DEFAULT_MODELS[0])
-        s.add_argument("--backends", nargs="+", default=BACKENDS, choices=BACKENDS + ["eager"])
+        s.add_argument("--backends", nargs="+", default=BACKENDS, choices=BACKENDS + EXTRA_BACKENDS)
         s.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
         s.add_argument("--batch", type=int, default=1)
         s.add_argument("--steps", type=int, default=steps)

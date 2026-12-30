@@ -26,8 +26,10 @@ with left padding) gets an output of exactly 0 and no gradient.
 
 How the work is split (the comments in the shader say more):
 
-    - A threadgroup has 4 SIMD groups of 32 threads. In the forward and in the dQ kernel it owns 32 query rows of one
-      (batch, head), 8 rows per SIMD group; in the dK/dV kernel it owns 32 keys, 8 per SIMD group.
+    - A threadgroup has 2 to 8 SIMD groups of 32 threads (CONFIG below, tuned per head dim). In the forward and in
+      the dQ kernel it owns 8 query rows of one (batch, head) per SIMD group; in the dK/dV kernel, 8 keys per SIMD
+      group. With a causal mask, blocks that are entirely visible skip the mask test, and the threadgroups with the
+      most work are started first.
     - Matrix products use simdgroup_float8x8, the 8 x 8 matrix tiles Apple GPUs multiply in hardware. Each SIMD group
       keeps its own rows of q (or k and v) and its accumulators in registers as a row of 8 x 8 tiles.
     - The other operand (a block of k and v, or of q and dO) is loaded once per threadgroup into threadgroup memory,
@@ -597,9 +599,14 @@ def _params(q, k, v, o, causal: bool, key_mask) -> list[int]:
             *_strides(q), *_strides(k), *_strides(v), *_strides(o)]
 
 
+@functools.cache
+def _no_mask(device) -> torch.Tensor:
+    return torch.zeros(1, dtype=torch.uint8, device=device)  # unused by the kernels, but every buffer needs a tensor
+
+
 def _mask_arg(key_mask: torch.Tensor | None, device) -> torch.Tensor:
     if key_mask is None:
-        return torch.zeros(1, dtype=torch.uint8, device=device)  # unused, but every buffer needs a tensor
+        return _no_mask(torch.device(device))
     return key_mask.to(dtype=torch.uint8).contiguous()
 
 

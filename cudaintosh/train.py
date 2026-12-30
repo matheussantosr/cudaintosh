@@ -23,8 +23,13 @@ def train_torch(
     sdpa: bool = False,
     cudaintosh: dict | None = None,
     seed: int = 0,
+    optimizer: str = "torch",
 ) -> Iterator[dict]:
-    """Train the PyTorch GPT. `cudaintosh` is None for plain PyTorch, or the keyword arguments for cudaintosh.optimize."""
+    """Train the PyTorch GPT. `cudaintosh` is None for plain PyTorch, or the keyword arguments for cudaintosh.optimize.
+
+    optimizer: "torch" (torch.optim.AdamW, its default foreach implementation), "torch-fused" (AdamW(fused=True)) or
+    "cudaintosh" (cudaintosh.AdamW, the Metal kernel).
+    """
     import torch
 
     from cudaintosh.models.torch_gpt import GPT
@@ -35,7 +40,13 @@ def train_torch(
         from cudaintosh import optimize
 
         optimize(model, verbose=False, **cudaintosh)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    if optimizer == "cudaintosh":
+        from cudaintosh import AdamW
+
+        opt = AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    else:
+        opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay,
+                                **({"fused": True} if optimizer == "torch-fused" else {}))
     batches = Batches(ds.train, cfg.batch_size, cfg.block_size, seed=seed)
     sync = torch.mps.synchronize if device == "mps" else (lambda: None)
 

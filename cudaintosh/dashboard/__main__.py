@@ -59,7 +59,7 @@ def make_gen(lane: str, cfg, ds, steps: int):
     if lane == "cpu":
         return train.train_torch(cfg, ds, steps, device="cpu")
     if lane == "cudaintosh":
-        return train.train_torch(cfg, ds, steps, device="mps", cudaintosh={})
+        return train.train_torch(cfg, ds, steps, device="mps", cudaintosh={}, optimizer="cudaintosh")
     if lane in ("mlx", "mlx-compiled"):
         return train.train_mlx(cfg, ds, steps, compile=lane == "mlx-compiled")
     raise ValueError(lane)
