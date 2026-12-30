@@ -1,0 +1,56 @@
+name: Benchmark result
+description: Share the numbers from `python -m cudintosh.bench` on your Mac
+title: "[bench] <your Mac, e.g. M3 Max 40-core GPU 64 GB>"
+labels: [benchmark]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for running the benchmark! Every chip added makes the results table more useful.
+        Close other GPU-heavy apps (browsers with video or WebGL, games) and plug in the power adapter before running.
+
+        ```sh
+        python -m cudintosh.bench --backends mps cudintosh mlx mlx-compiled mps-sdpa cpu --cooldown 60
+        ```
+  - type: input
+    id: mac
+    attributes:
+      label: Mac model and chip
+      description: Apple menu > About This Mac. Include the GPU core count if you know it.
+      placeholder: MacBook Air 13" M2, 8-core GPU
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: Memory
+      placeholder: 16 GB
+    validations:
+      required: true
+  - type: dropdown
+    id: cooling
+    attributes:
+      label: Cooling
+      options:
+        - Fanless (MacBook Air)
+        - Has a fan (MacBook Pro, Mac mini, Mac Studio, iMac, Mac Pro)
+    validations:
+      required: true
+  - type: textarea
+    id: table
+    attributes:
+      label: Output
+      description: Paste everything the bench printed, from the first line (chip and versions) to the table.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: json
+    attributes:
+      label: JSON (optional)
+      description: Drag in the `runs/bench-*.json` file the bench saved. It has the per-step times and thermal states.
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Power adapter on or off, other apps open, anything odd you noticed.

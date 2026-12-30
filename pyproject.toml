@@ -1,18 +1,39 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cudintosh"
-version = "0.0.1"
-description = "Faster training of small PyTorch models on Apple Silicon Macs, with Metal kernels"
+version = "0.1.0"
+description = "Metal kernels that make PyTorch training faster on Apple Silicon Macs. CUDA for the Macintosh, sort of."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Matheus Rodrigues" }]
 requires-python = ">=3.10"
 dependencies = ["torch>=2.6", "numpy"]
+keywords = ["pytorch", "apple-silicon", "metal", "mps", "mac", "gpu", "kernels", "training", "mlx"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 
 [project.optional-dependencies]
 mlx = ["mlx"]
 dev = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/matheussantosr/cudintosh"
+Repository = "https://github.com/matheussantosr/cudintosh"
+Issues = "https://github.com/matheussantosr/cudintosh/issues"
 
 [tool.setuptools.packages.find]
 include = ["cudintosh*"]
