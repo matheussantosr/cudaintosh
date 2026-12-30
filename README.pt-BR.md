@@ -1,6 +1,11 @@
 <p align="right"><a href="README.md">English</a> · <b>Português (Brasil)</b> · <a href="README.de.md">Deutsch</a></p>
 
-# cudintosh
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/lockup-dark.svg">
+    <img src="docs/logo/lockup.svg" alt="cudintosh" width="460">
+  </picture>
+</p>
 
 **A CUDA nunca chegou ao Macintosh. Então a gente escreveu uns kernels por conta própria.**
 
