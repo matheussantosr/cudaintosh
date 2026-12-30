@@ -77,12 +77,16 @@ class Report:
         return "\n".join(lines)
 
 
-def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, loss: bool = True,
-             verbose: bool = True) -> nn.Module:
+def optimize(model: nn.Module, *, attention: bool | str = "auto", gelu: bool = True, verbose: bool = True,
+             **hf_parts: bool) -> nn.Module:
     """Use cudaintosh's Metal kernels inside `model` wherever a supported pattern is found. Returns the same model.
 
-    A Hugging Face transformers model is switched to the blocked attention kernels right away, through
-    transformers' attention interface (see cudaintosh.hf); any other model is handled as below.
+    A Hugging Face transformers model is switched right away (see cudaintosh.hf): the blocked attention kernels,
+    the fused linear cross-entropy for the loss, and fused RMSNorm, SwiGLU and RoPE where the architecture has them.
+    Extra keyword arguments `loss`, `norm`, `mlp` and `rope` (all True by default) turn those parts off one by one.
+    With attention="auto" (the default) models with head dim 128 keep PyTorch's SDPA, which is as fast there; pass
+    attention=True to use the kernels anyway. For other models "auto" means True.
+    Any other model is handled as below.
 
     The model is changed in place and its parameters, buffers and state_dict are untouched. Move it to the GPU
     (`model.to("mps")`) before the first forward pass: that is when the patterns are looked for. Set `attention` or
@@ -94,7 +98,9 @@ def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, los
 
     if hf.is_transformers_model(model):
         # Hugging Face models get their attention switched through transformers' own extension point instead.
-        return hf.optimize(model, verbose=verbose, attention=attention, loss=loss)
+        return hf.optimize(model, verbose=verbose, attention=attention, **hf_parts)
+    if hf_parts:
+        raise TypeError(f"{', '.join(hf_parts)}: only for Hugging Face transformers models")
     if "forward" in model.__dict__ and hasattr(model, "_cudaintosh"):
         return model  # already optimized and active
 

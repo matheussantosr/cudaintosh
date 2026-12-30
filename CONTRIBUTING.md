@@ -40,13 +40,13 @@ CUDAINTOSH_HF_MODELS=1 python -m pytest tests/test_hf.py -v
 
 | path | what it is |
 |---|---|
-| `cudaintosh/kernels/` | the Metal kernels. `gelu.py` is the simplest one; read it first. `metal.py` has the shared helpers. `flash_attention.py` is the blocked attention (forward, and the two backward kernels). |
+| `cudaintosh/kernels/` | the Metal kernels. `gelu.py` is the simplest one; read it first. `metal.py` has the shared helpers. `flash_attention.py` is the blocked attention (forward, and the two backward kernels), `cross_entropy.py` the fused linear cross-entropy, `rmsnorm.py`, `swiglu.py` and `rope.py` the Llama-style layers, `adamw.py` the optimizer step (`cudaintosh.AdamW`). |
 | `cudaintosh/ops.py` | public ops: the kernel on mps, plain PyTorch everywhere else |
 | `cudaintosh/rewrite.py` | `cudaintosh.optimize`: finds patterns in a model's graph and swaps in the ops |
-| `cudaintosh/hf.py` | `cudaintosh.optimize` for Hugging Face models: registers the attention with transformers' `AttentionInterface` |
+| `cudaintosh/hf.py` | `cudaintosh.optimize` for Hugging Face models: the attention backend, the fused loss, and the RMSNorm, SwiGLU and RoPE replacements |
 | `cudaintosh/memory.py` | longest context (or batch) that trains, tokens per second, and a loss check, on Hugging Face models |
 | `cudaintosh/bench.py` | full training-step benchmark, one process per backend, with cool-down and thermal tracking |
-| `cudaintosh/opbench.py` | one kernel against the PyTorch ops it replaces |
+| `cudaintosh/opbench.py` | one kernel against the PyTorch ops it replaces (`attention`, `loss`, `layers`, ...), and `attention-tune` for the attention kernels' launch shapes |
 | `cudaintosh/profile.py` | where the GPU time of an mps training step goes, per aten op |
 | `cudaintosh/plots.py` | the README charts, as SVG, from the benchmark JSON in `docs/data/` |
 | `cudaintosh/thermal.py` | the macOS thermal pressure level, read through libnotify so it is current in long-running processes |
@@ -62,6 +62,9 @@ CUDAINTOSH_HF_MODELS=1 python -m pytest tests/test_hf.py -v
    template instantiated for `float`, `half` and `bfloat`, compiled with `compile_library(SOURCE)`, and a
    `torch.autograd.Function` with forward and backward. Do the math in `float` inside the kernel. Comment the thread
    layout: which thread handles which elements, and how threads combine their results.
+   Put `UNROLL` (`_Pragma("clang loop unroll(full)")`, see `flash_attention.py`) before loops with compile-time
+   bounds that index arrays of registers or simdgroup matrices: without it the Metal compiler may keep those arrays
+   in memory, which made the attention kernels 2.5x slower.
 3. **Write a reference** in plain PyTorch next to it and **test against it** in `tests/test_<name>.py`: forward and
    backward, float32 with tight tolerances, float16 and bfloat16 with loose ones, and awkward shapes (size 1, sizes
    that are not multiples of 32, the largest shape you care about).

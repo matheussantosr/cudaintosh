@@ -1,25 +1,40 @@
-"""Hugging Face transformers models on cudaintosh's blocked attention kernels.
+"""Hugging Face transformers models on cudaintosh's kernels.
 
     import cudaintosh
     model = AutoModelForCausalLM.from_pretrained("HuggingFaceTB/SmolLM2-135M").to("mps")
     cudaintosh.optimize(model)   # prints what it switched; train as usual
 
-How it works. transformers lets other libraries register an attention function under a name (`AttentionInterface`),
+What `optimize()` changes, each part with its own switch (all on by default):
+
+    attention   every attention layer -> the blocked Metal attention (kernels/flash_attention.py), through
+                transformers' attention interface
+    loss        lm_head + cross-entropy -> the fused linear cross-entropy (kernels/cross_entropy.py), in calls with
+                labels and gradients enabled; the output's `logits` is then None (the logits are never built)
+    norm        RMSNorm modules -> one Metal kernel forward, two backward (kernels/rmsnorm.py)
+    mlp         silu(gate) * up -> the Metal SwiGLU (kernels/swiglu.py); GPT-2's eight-op tanh GELU -> PyTorch's
+                single-kernel gelu(approximate="tanh")
+    rope        apply_rotary_pos_emb -> the Metal RoPE (kernels/rope.py), patched in the model's modeling file
+
+The attention: transformers lets other libraries register an attention function under a name (`AttentionInterface`),
 together with the function that builds the attention mask for it (`AttentionMaskInterface`); a model then uses it
 through `model.set_attn_implementation(name)` or `from_pretrained(..., attn_implementation=name)`. `register()` adds
-"cudaintosh" to both, and `optimize()` switches the model to it. No model code is patched or traced.
+"cudaintosh" to both, and `optimize()` switches the model to it.
 
 The mask builder keeps the mask small. For plain causal attention it returns None (no padding) or the (batch, Tk)
 padding mask itself, which the kernels read directly, instead of the (batch, 1, Tq, Tk) tensor SDPA gets. Anything
 else (sliding windows, packed sequences, custom masks) gets SDPA's usual 4-d mask, and the attention function hands
 those layers to SDPA.
 
-The attention function runs the kernels when it can and otherwise calls transformers' own SDPA attention with the
-same arguments, so a layer it cannot handle still computes the right thing, just without the memory saving. The
-first time a reason to fall back comes up it warns, and `cudaintosh.report(model)` lists every reason seen.
-Fallbacks: tensors not on mps or not float32/float16/bfloat16, head dims other than 32/64/80/96/128, attention
-dropout while training (p > 0), sliding-window layers, soft-capping, attention sinks, position biases (ALiBi, T5),
-non-causal attention (encoders, cross-attention), custom 4-d masks and packed sequences.
+Every replacement runs its kernel when it can and otherwise the original PyTorch code with the same arguments, so a
+call it cannot handle still computes the right thing, just without the saving. The first time a reason to fall back
+comes up for the attention it warns, and `cudaintosh.report(model)` lists every reason seen. Attention fallbacks:
+tensors not on mps or not float32/float16/bfloat16, head dims other than 32/64/80/96/128, attention dropout while
+training (p > 0), sliding-window layers, soft-capping, attention sinks, position biases (ALiBi, T5), non-causal
+attention (encoders, cross-attention), custom 4-d masks and packed sequences.
+
+The norm, MLP, loss and RoPE replacements only apply to the architectures listed in RMSNORM_CLASSES,
+SWIGLU_MLP_CLASSES, FUSED_LOSS_MODELS and ROPE_ATTENTION_CLASSES (Llama, Qwen2, Qwen3, Mistral, and GPT-2 for the
+loss and GELU), whose code they were checked against; other models keep their own code for those parts.
 """
 
 from __future__ import annotations
@@ -339,11 +354,27 @@ def _install_rope(model, report) -> int:
 # optimize() for transformers models.
 
 
-def optimize(model: nn.Module, verbose: bool = True, attention: bool = True, loss: bool = True, norm: bool = True,
-             mlp: bool = True, rope: bool = True):
+# Head dims where the blocked attention is not faster than PyTorch's SDPA on an M2 (forward + backward, 0.89x to
+# 1.02x at T = 512 to 4096 for head dim 128, against 1.8x to 2.2x for head dim 64). With attention="auto" these models
+# keep SDPA; attention=True uses the kernels anyway (they never store the T x T matrix).
+SDPA_HEAD_DIMS = {128}
+
+
+def _head_dim(config) -> int | None:
+    head_dim = getattr(config, "head_dim", None)
+    if head_dim is None and getattr(config, "num_attention_heads", None):
+        head_dim = config.hidden_size // config.num_attention_heads
+    if head_dim is None and getattr(config, "n_head", None):
+        head_dim = config.n_embd // config.n_head
+    return head_dim
+
+
+def optimize(model: nn.Module, verbose: bool = True, attention: bool | str = "auto", loss: bool = True,
+             norm: bool = True, mlp: bool = True, rope: bool = True):
     """Switch a transformers model to cudaintosh's kernels. Returns the same model; see cudaintosh.optimize.
 
-    attention: use the blocked attention through transformers' attention interface.
+    attention: "auto" (default) uses the blocked attention through transformers' attention interface where it is
+        faster than SDPA (every supported head dim except 128); True uses it for any supported head dim; False never.
     loss: compute lm_head + cross-entropy with the fused linear cross-entropy when labels are given.
     norm, mlp, rope: RMSNorm, the SwiGLU (or GPT-2 tanh GELU) activation and rotary embeddings as fused kernels.
     """
@@ -354,6 +385,10 @@ def optimize(model: nn.Module, verbose: bool = True, attention: bool = True, los
     config = model.config
     changed = []
 
+    if attention == "auto" and _head_dim(config) in SDPA_HEAD_DIMS:
+        report.skipped.append(f"attention: head dim {_head_dim(config)}, where the kernels are not faster than SDPA "
+                              "on the Macs measured; optimize(model, attention=True) uses them anyway (less memory)")
+        attention = False
     if attention:
         why = _switch_attention(model, report)
         if why is None:
@@ -441,11 +476,7 @@ def _static_notes(model) -> list[str]:
         if p > 0:
             notes.append(f"{name}={p:g}: in training mode attention falls back to SDPA (set it to 0.0 to train with "
                          "the kernels; eval mode is not affected)")
-    head_dim = getattr(config, "head_dim", None)
-    if head_dim is None and getattr(config, "num_attention_heads", None):
-        head_dim = config.hidden_size // config.num_attention_heads
-    if head_dim is None and getattr(config, "n_head", None):
-        head_dim = config.n_embd // config.n_head
+    head_dim = _head_dim(config)
     from cudaintosh.kernels.flash_attention import HEAD_DIMS
 
     if head_dim is not None and head_dim not in HEAD_DIMS:

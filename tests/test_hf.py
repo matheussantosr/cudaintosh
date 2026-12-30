@@ -204,6 +204,16 @@ def test_loss_false_keeps_the_logits():
     assert model(input_ids=ids, labels=ids).logits is not None
 
 
+def test_head_dim_128_keeps_sdpa_unless_asked():
+    model = tiny("llama", head_dim=128)
+    cudaintosh.optimize(model, verbose=False)
+    assert model.config._attn_implementation == "sdpa"
+    assert any("head dim 128" in s for s in cudaintosh.report(model).skipped)
+    model = tiny("llama", head_dim=128)
+    cudaintosh.optimize(model, verbose=False, attention=True)
+    assert model.config._attn_implementation == "cudaintosh"
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Real checkpoints (downloads), only with CUDAINTOSH_HF_MODELS=1.
 

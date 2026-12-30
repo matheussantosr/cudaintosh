@@ -3,6 +3,7 @@
     python -m cudaintosh.plots                                  # docs/data/*.json -> docs/images/*.svg
     python -m cudaintosh.plots --bench runs/bench-....json --out-dir my-charts
     python -m cudaintosh.plots --memory runs/v2/search-*.json --speed runs/v2/speed-*.json
+    python -m cudaintosh.plots --attention runs/v2/attention-fp32.json
 
 Each chart is written twice, `<name>-light.svg` and `<name>-dark.svg`, with a transparent background, so a README can
 pick the right one with <picture> on GitHub's light and dark themes.
@@ -37,6 +38,8 @@ LABELS = {
     "cpu": "PyTorch (CPU)",
     "mps-metal-gelu": "PyTorch + Metal GELU only",
     "mps-fused-softmax": "PyTorch + fused softmax only",
+    "mps-fused-adam": "PyTorch (mps), AdamW(fused=True)",
+    "cudaintosh-model": "cudaintosh, PyTorch's AdamW",
 }
 NOISY_SPREAD = 0.05  # a row whose p10..p90 range is wider than 5% of its median is marked as noisy
 
@@ -157,6 +160,58 @@ def sweep_chart(data: dict, theme: str) -> str:
     return _svg(width, height, body, title)
 
 
+def attention_chart(data: dict, theme: str) -> str:
+    """Speedup of the blocked attention over SDPA (forward + backward) per context length, one bar per head dim."""
+    c = THEMES[theme]
+    rows = data["rows"]
+    dims = sorted({r["head_dim"] for r in rows})
+    lengths = sorted({r["context"] for r in rows})
+    by = {(r["head_dim"], r["context"]): r["sdpa_ms"] / r["cudaintosh_ms"] for r in rows}
+    width, left, top, plot_h, bottom = 760, 46, 84, 220, 60
+    height = top + plot_h + bottom
+    vmax = max(2.5, max(by.values()) * 1.2)
+    plot_w = width - left - 10
+    slot = plot_w / len(lengths)
+    bar_w = min(48, slot * 0.3)
+    colors = [c["accent"], c["other"]]
+    title = "Causal attention, cudaintosh vs PyTorch SDPA, forward + backward (higher is better)"
+    body = [_text(0, 22, title, c["text"], 16, weight=600),
+            _text(0, 44, _conditions(data["machine"], data.get("date"), dtype=data.get("dtype"), mlx=False),
+                  c["muted"], 12.5)]
+
+    def y_of(v):
+        return top + plot_h * (1 - v / vmax)
+
+    for k in range(0, int(vmax * 2) + 1):
+        tick = k / 2
+        y = y_of(tick)
+        body.append(f'<line x1="{left}" x2="{width - 10}" y1="{y:.1f}" y2="{y:.1f}" stroke="{c["grid"]}" '
+                    f'stroke-width="{1.5 if tick == 1 else 1}"' + (' stroke-dasharray="4 4"' if tick == 1 else "")
+                    + "/>")
+        body.append(_text(left - 8, y + 4, f"{tick:g}x", c["muted"], 12, "end"))
+    for i, n in enumerate(lengths):
+        cx = left + slot * (i + 0.5)
+        for j, d in enumerate(dims):
+            if (d, n) not in by:
+                continue
+            v = by[(d, n)]
+            x = cx - len(dims) * (bar_w + 4) / 2 + j * (bar_w + 4)
+            y = y_of(v)
+            body.append(_bar_v(x, y, bar_w, top + plot_h - y, colors[j % 2]))
+            body.append(_text(x + bar_w / 2, y - 6, f"{v:.2f}x", c["text"], 12, "middle", 600 if j == 0 else 400))
+        body.append(_text(cx, top + plot_h + 20, f"T = {n:,}", c["text"], 13, "middle"))
+    legend_y = height - 8
+    x = left
+    for j, d in enumerate(dims):
+        r = next(r for r in rows if r["head_dim"] == d)
+        label = f"head dim {d} ({r['heads']} heads, {r['kv_heads']} k/v heads)"
+        body.append(f'<rect x="{x}" y="{legend_y - 10}" width="10" height="10" fill="{colors[j % 2]}"/>')
+        body.append(_text(x + 15, legend_y, label, c["text"], 12))
+        x += 30 + 7 * len(label)
+    body.append(_text(x, legend_y, "batch 1; SDPA time / cudaintosh time; dashed = same speed", c["muted"], 12))
+    return _svg(width, height, body, title)
+
+
 def _short(model: str) -> str:
     return model.split("/")[-1].replace("openai-community/", "")
 
@@ -216,7 +271,7 @@ def speed_chart(data: dict, theme: str) -> str:
     vmax = max(max(v["tokens_per_s"] for v in by_len[n].values()) for n in lengths) * 1.2
     plot_w = width - left - 10
     slot = plot_w / max(1, len(lengths))
-    bar_w = min(56, slot * 0.32)
+    bar_w = min(48, slot * 0.25)
     title = f"Training throughput, {_short(data['model'])} (higher is better)"
     sub = (_conditions(data["machine"], data.get("date"), dtype=data.get("dtype"), mlx=False)
            + f" · batch {data['batch']}" + (" · checkpointing" if data.get("checkpointing") else ""))
@@ -231,24 +286,29 @@ def speed_chart(data: dict, theme: str) -> str:
         y = y_of(k * tick)
         body.append(f'<line x1="{left}" x2="{width - 10}" y1="{y:.1f}" y2="{y:.1f}" stroke="{c["grid"]}"/>')
         body.append(_text(left - 8, y + 4, f"{k * tick:,}", c["muted"], 12, "end"))
+    series = [("sdpa", "PyTorch (SDPA, AdamW)", c["base"]), ("cudaintosh", "cudaintosh.optimize", c["other"]),
+              ("cudaintosh-adamw", "+ cudaintosh.AdamW", c["accent"])]
+    series = [s for s in series if all(s[0] in by_len[n] for n in lengths)]
+    group = len(series) * (bar_w + 4)
     for i, n in enumerate(lengths):
         cx = left + slot * (i + 0.5)
-        sd, us = by_len[n]["sdpa"], by_len[n]["cudaintosh"]
-        for j, (r, color) in enumerate([(sd, c["base"]), (us, c["accent"])]):
-            x = cx - bar_w - 2 + j * (bar_w + 4)
+        for j, (key, _, color) in enumerate(series):
+            r = by_len[n][key]
+            x = cx - group / 2 + j * (bar_w + 4)
             y = y_of(r["tokens_per_s"])
             body.append(_bar_v(x, y, bar_w, top + plot_h - y, color))
             body.append(_text(x + bar_w / 2, y - 6, f"{r['tokens_per_s']:,.0f}", c["text"], 12, "middle"))
         body.append(_text(cx, top + plot_h + 20, f"{n:,} tokens", c["text"], 13, "middle"))
-        body.append(_text(cx, top + plot_h + 37, f"{us['tokens_per_s'] / sd['tokens_per_s']:.2f}x", c["muted"], 12,
-                          "middle"))
+        best = by_len[n][series[-1][0]]
+        body.append(_text(cx, top + plot_h + 37, f"{best['tokens_per_s'] / by_len[n]['sdpa']['tokens_per_s']:.2f}x",
+                          c["muted"], 12, "middle"))
     legend_y = height - 6
-    body.append(f'<rect x="{left}" y="{legend_y - 10}" width="10" height="10" fill="{c["base"]}"/>')
-    body.append(_text(left + 15, legend_y, "PyTorch SDPA", c["text"], 12))
-    body.append(f'<rect x="{left + 120}" y="{legend_y - 10}" width="10" height="10" fill="{c["accent"]}"/>')
-    body.append(_text(left + 135, legend_y, "cudaintosh", c["text"], 12))
-    body.append(_text(left + 230, legend_y, "tokens per second, median of the timed steps; ratio under each length",
-                      c["muted"], 12))
+    x = left
+    for _, label, color in series:
+        body.append(f'<rect x="{x}" y="{legend_y - 10}" width="10" height="10" fill="{color}"/>')
+        body.append(_text(x + 15, legend_y, label, c["text"], 12))
+        x += 30 + 6.6 * len(label)
+    body.append(_text(x, legend_y, "tokens/s, median; ratio of the last bar", c["muted"], 12))
     return _svg(width, height, body, title)
 
 
@@ -261,6 +321,8 @@ def main(argv=None) -> None:
                    "(default: docs/data/memory-search-*.json)")
     p.add_argument("--speed", type=Path, nargs="*", help="outputs of python -m cudaintosh.memory speed "
                    "(default: docs/data/memory-speed-*.json)")
+    p.add_argument("--attention", type=Path, nargs="*", help="outputs of python -m cudaintosh.opbench attention "
+                   "(default: docs/data/attention-*.json)")
     p.add_argument("--out-dir", type=Path, default=IMAGES_DIR)
     args = p.parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -278,6 +340,13 @@ def main(argv=None) -> None:
         for theme in THEMES:
             out = args.out_dir / f"{name}-{theme}.svg"
             out.write_text(speed_chart(data, theme))
+            print(f"wrote {out}")
+    attention = args.attention if args.attention is not None else sorted(DATA_DIR.glob("attention-*.json"))
+    for f in attention:
+        data = json.loads(f.read_text())
+        for theme in THEMES:
+            out = args.out_dir / f"{f.stem}-{theme}.svg"
+            out.write_text(attention_chart(data, theme))
             print(f"wrote {out}")
     for name, path, draw in [("bench", args.bench, bench_chart), ("softmax-sweep", args.sweep, sweep_chart)]:
         if not path.exists():
