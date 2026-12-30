@@ -235,14 +235,117 @@ def _install_fused_loss(model, report) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# RMSNorm, the MLP activation and RoPE: replaced per module (norms, MLPs) or per model file (RoPE).
+
+NORM = "RMSNorm -> Metal RMSNorm"
+SWIGLU = "MLP silu(gate) * up -> Metal SwiGLU"
+GELU_TANH = "GELU tanh approximation (gelu_new) -> PyTorch's fused gelu(approximate='tanh')"
+ROPE = "rotary embeddings (apply_rotary_pos_emb) -> Metal RoPE"
+RMSNORM_CLASSES = {"LlamaRMSNorm", "Qwen2RMSNorm", "Qwen3RMSNorm", "MistralRMSNorm"}
+SWIGLU_MLP_CLASSES = {"LlamaMLP", "Qwen2MLP", "Qwen3MLP", "MistralMLP"}
+ROPE_ATTENTION_CLASSES = {"LlamaAttention", "Qwen2Attention", "Qwen3Attention", "MistralAttention"}
+
+
+def _install_norms(model, report) -> int:
+    from cudaintosh.kernels.metal import supported
+    from cudaintosh.kernels.rmsnorm import rms_norm
+
+    count = 0
+    for module in model.modules():
+        if type(module).__name__ not in RMSNORM_CLASSES or "forward" in module.__dict__:
+            continue
+        original = module.forward
+
+        def forward(hidden_states, _m=module, _original=original):
+            if supported(hidden_states) and hidden_states.dtype == _m.weight.dtype:
+                return rms_norm(hidden_states, _m.weight, _m.variance_epsilon)
+            report.fallbacks[f"RMSNorm: input {hidden_states.dtype} on {hidden_states.device.type}, weight "
+                             f"{_m.weight.dtype}"] += 1
+            return _original(hidden_states)
+
+        module.forward = forward
+        count += 1
+    return count
+
+
+def _install_mlps(model, report) -> tuple[int, int]:
+    """SwiGLU MLPs get the fused kernel; GPT-2's gelu_new gets PyTorch's single-kernel tanh GELU."""
+    from cudaintosh.kernels.metal import supported
+    from cudaintosh.kernels.swiglu import swiglu
+
+    swiglus = gelus = 0
+    for module in model.modules():
+        name = type(module).__name__
+        if name in SWIGLU_MLP_CLASSES and "forward" not in module.__dict__:
+            act = getattr(module.config, "hidden_act", None)
+            if act != "silu":
+                report.skipped.append(f"MLP: activation {act!r}, the SwiGLU kernel is for silu")
+                continue
+            original = module.forward
+
+            def forward(x, _m=module, _original=original):
+                gate, up = _m.gate_proj(x), _m.up_proj(x)
+                if supported(gate) and gate.dtype == up.dtype:
+                    return _m.down_proj(swiglu(gate, up))
+                report.fallbacks[f"SwiGLU: {gate.dtype} on {gate.device.type}"] += 1
+                return _m.down_proj(_m.act_fn(gate) * up)
+
+            module.forward = forward
+            swiglus += 1
+        elif name == "GPT2MLP" and type(getattr(module, "act", None)).__name__ == "NewGELUActivation":
+            module.act = TanhGELU()
+            gelus += 1
+    return swiglus, gelus
+
+
+class TanhGELU(nn.Module):
+    """0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) as one PyTorch kernel instead of eight (GPT-2's gelu_new)."""
+
+    def forward(self, x):
+        return torch.nn.functional.gelu(x, approximate="tanh")
+
+
+def _install_rope(model, report) -> int:
+    """Swap apply_rotary_pos_emb in the model's own modeling file (e.g. modeling_llama) for the Metal RoPE.
+
+    This affects every model of that architecture in the process, not only this one; calls the kernel cannot take
+    (other devices or dtypes, unsqueeze_dim != 1) run the original function, so other models see the same results.
+    """
+    from cudaintosh.kernels.rope import apply_rope, why_unsupported
+
+    modules = {sys.modules[type(m).__module__] for m in model.modules()
+               if type(m).__name__ in ROPE_ATTENTION_CLASSES}
+    for mod in modules:
+        current = getattr(mod, "apply_rotary_pos_emb", None)
+        if current is None or getattr(current, "_cudaintosh", False):
+            continue
+        original = current
+
+        def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1, _original=original):
+            if unsqueeze_dim == 1 and why_unsupported(q, k, cos, sin) is None:
+                return apply_rope(q, k, cos, sin)
+            for r in _reports.values():  # the report of whichever optimized model this call belongs to
+                r.fallbacks["RoPE: " + (why_unsupported(q, k, cos, sin) or f"unsqueeze_dim={unsqueeze_dim}")] += 1
+                break
+            return _original(q, k, cos, sin, unsqueeze_dim)
+
+        apply_rotary_pos_emb._cudaintosh = True
+        apply_rotary_pos_emb.__wrapped__ = original
+        mod.apply_rotary_pos_emb = apply_rotary_pos_emb
+    return len(modules)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # optimize() for transformers models.
 
 
-def optimize(model: nn.Module, verbose: bool = True, attention: bool = True, loss: bool = True):
+def optimize(model: nn.Module, verbose: bool = True, attention: bool = True, loss: bool = True, norm: bool = True,
+             mlp: bool = True, rope: bool = True):
     """Switch a transformers model to cudaintosh's kernels. Returns the same model; see cudaintosh.optimize.
 
     attention: use the blocked attention through transformers' attention interface.
     loss: compute lm_head + cross-entropy with the fused linear cross-entropy when labels are given.
+    norm, mlp, rope: RMSNorm, the SwiGLU (or GPT-2 tanh GELU) activation and rotary embeddings as fused kernels.
     """
     from cudaintosh.rewrite import Report
 
@@ -265,6 +368,20 @@ def optimize(model: nn.Module, verbose: bool = True, attention: bool = True, los
             changed.append("fused loss")
         else:
             report.skipped.append(f"loss: {why}")
+    if norm and (n := _install_norms(model, report)):
+        report.replaced[(NORM, f"{n} norms")] += 1
+        changed.append("RMSNorm")
+    if mlp:
+        n_swiglu, n_gelu = _install_mlps(model, report)
+        if n_swiglu:
+            report.replaced[(SWIGLU, f"{n_swiglu} MLPs")] += 1
+            changed.append("SwiGLU")
+        if n_gelu:
+            report.replaced[(GELU_TANH, f"{n_gelu} MLPs")] += 1
+            changed.append("GELU")
+    if rope and _install_rope(model, report):
+        report.replaced[(ROPE, "all layers")] += 1
+        changed.append("RoPE")
 
     if not changed:
         return _unchanged(model, report, "model unchanged")

@@ -64,7 +64,7 @@ class Report:
             by_pattern[pattern] += 1
         for pattern, n in by_pattern.items():
             wheres = [w for p, w in self.replaced if p == pattern]
-            if len(wheres) == 1 and wheres[0].endswith("layers"):
+            if len(wheres) == 1 and " " in wheres[0]:  # a summary such as "30 layers", not a module path
                 lines.append(f"  replaced {pattern} in {wheres[0]}")
             else:
                 lines.append(f"  replaced {n} x {pattern}")
