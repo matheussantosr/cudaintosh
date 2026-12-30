@@ -32,10 +32,12 @@ def test_matches_pytorch_float32(shape, bias):
     n, d, v, rows = shape
     x, w, b, y = make(n, d, v, torch.float32, bias=bias, ignore_every=7 if n > 7 else 0)
     ours = linear_cross_entropy(x, w, y, bias=b, rows_per_chunk=rows)
-    ref = linear_cross_entropy_reference(x, w, y, bias=b)
-    torch.testing.assert_close(ours, ref, rtol=1e-5, atol=1e-5)
-    for g, r in zip(grads(ours, (x, w, b)), grads(ref, (x, w, b))):
-        torch.testing.assert_close(g, r, rtol=1e-4, atol=1e-6)
+    # The reference runs on the CPU: on GitHub's virtual Mac runners, mps F.linear(x, w, bias) drops the bias.
+    xc, wc, bc = (t.detach().cpu().requires_grad_() if t is not None else None for t in (x, w, b))
+    ref = linear_cross_entropy_reference(xc, wc, y.cpu(), bias=bc)
+    torch.testing.assert_close(ours.cpu(), ref, rtol=1e-5, atol=1e-5)
+    for g, r in zip(grads(ours, (x, w, b)), grads(ref, (xc, wc, bc))):
+        torch.testing.assert_close(g.cpu(), r, rtol=1e-4, atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
