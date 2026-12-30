@@ -1,0 +1,97 @@
+{
+ "machine": {
+  "python": "3.12.13",
+  "macos": "26.3",
+  "chip": "Apple M2",
+  "ram_gb": 16,
+  "torch": "2.16.0",
+  "mlx": "0.33.0",
+  "numpy": "2.6.0",
+  "transformers": "5.27.1"
+ },
+ "date": "2026-12-30",
+ "dtype": "bfloat16",
+ "op": "causal attention forward + backward: SDPA vs cudaintosh blocked attention",
+ "rows": [
+  {
+   "batch": 1,
+   "heads": 9,
+   "kv_heads": 3,
+   "context": 512,
+   "head_dim": 64,
+   "sdpa_ms": 2.4057135015027598,
+   "cudaintosh_ms": 1.3093333764118142,
+   "thermal": "nominal"
+  },
+  {
+   "batch": 1,
+   "heads": 9,
+   "kv_heads": 3,
+   "context": 1024,
+   "head_dim": 64,
+   "sdpa_ms": 8.622260502306744,
+   "cudaintosh_ms": 4.373187504825182,
+   "thermal": "nominal"
+  },
+  {
+   "batch": 1,
+   "heads": 9,
+   "kv_heads": 3,
+   "context": 2048,
+   "head_dim": 64,
+   "sdpa_ms": 35.09777049475815,
+   "cudaintosh_ms": 16.20077100233175,
+   "thermal": "nominal"
+  },
+  {
+   "batch": 1,
+   "heads": 9,
+   "kv_heads": 3,
+   "context": 4096,
+   "head_dim": 64,
+   "sdpa_ms": 127.78245800291188,
+   "cudaintosh_ms": 60.66704149998259,
+   "thermal": "nominal"
+  },
+  {
+   "batch": 1,
+   "heads": 8,
+   "kv_heads": 8,
+   "context": 512,
+   "head_dim": 128,
+   "sdpa_ms": 3.255078125221189,
+   "cudaintosh_ms": 3.2318021221726667,
+   "thermal": "nominal"
+  },
+  {
+   "batch": 1,
+   "heads": 8,
+   "kv_heads": 8,
+   "context": 1024,
+   "head_dim": 128,
+   "sdpa_ms": 11.733229250239674,
+   "cudaintosh_ms": 11.53390624676831,
+   "thermal": "nominal"
+  },
+  {
+   "batch": 1,
+   "heads": 8,
+   "kv_heads": 8,
+   "context": 2048,
+   "head_dim": 128,
+   "sdpa_ms": 44.52022949408274,
+   "cudaintosh_ms": 44.4472290109843,
+   "thermal": "nominal"
+  },
+  {
+   "batch": 1,
+   "heads": 8,
+   "kv_heads": 8,
+   "context": 4096,
+   "head_dim": 128,
+   "sdpa_ms": 158.77875000296626,
+   "cudaintosh_ms": 171.7762290063547,
+   "thermal": "nominal"
+  }
+ ]
+}

@@ -1,0 +1,57 @@
+{
+ "machine": {
+  "python": "3.12.13",
+  "macos": "26.3",
+  "chip": "Apple M2",
+  "ram_gb": 16,
+  "torch": "2.16.0",
+  "mlx": "0.33.0",
+  "numpy": "2.6.0",
+  "transformers": "5.27.1"
+ },
+ "date": "2026-12-30",
+ "dtype": "float32",
+ "op": "lm_head + cross-entropy forward + backward (hidden 576, vocab 49152)",
+ "rows": [
+  {
+   "tokens": 1024,
+   "hidden": 576,
+   "vocab": 49152,
+   "torch_ms": 347.6500000106171,
+   "cudaintosh_ms": 125.77974998566788,
+   "torch_kept_bytes": 201327104,
+   "cudaintosh_kept_bytes": 115605760,
+   "thermal": "nominal"
+  },
+  {
+   "tokens": 2048,
+   "hidden": 576,
+   "vocab": 49152,
+   "torch_ms": 659.1106455016416,
+   "cudaintosh_ms": 244.25200000405312,
+   "torch_kept_bytes": 402653696,
+   "cudaintosh_kept_bytes": 117965056,
+   "thermal": "nominal"
+  },
+  {
+   "tokens": 4096,
+   "hidden": 576,
+   "vocab": 49152,
+   "torch_ms": 1323.942041504779,
+   "cudaintosh_ms": 476.2625000003027,
+   "torch_kept_bytes": 805306880,
+   "cudaintosh_kept_bytes": 122683648,
+   "thermal": "heavy"
+  },
+  {
+   "tokens": 8192,
+   "hidden": 576,
+   "vocab": 49152,
+   "torch_ms": 2859.4209580041934,
+   "cudaintosh_ms": 947.0163960068021,
+   "torch_kept_bytes": 1610613248,
+   "cudaintosh_kept_bytes": 132120832,
+   "thermal": "heavy"
+  }
+ ]
+}
