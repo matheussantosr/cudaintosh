@@ -50,8 +50,8 @@ def test_non_contiguous_input():
     torch.testing.assert_close(gelu(x), F.gelu(x))
 
 
-def test_gradcheck_float64_style_on_cpu_reference():
-    # mps has no float64, so compare a finite-difference estimate in float32 at a few points instead.
+def test_backward_matches_finite_differences():
+    # mps has no float64 for gradcheck, so compare against a central finite difference in float32.
     x = torch.linspace(-6, 6, 97, device="mps").requires_grad_()
     (dx,) = torch.autograd.grad(gelu(x).sum(), x)
     eps = 1e-2
