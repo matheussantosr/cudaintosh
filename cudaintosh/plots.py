@@ -280,8 +280,8 @@ def e2e_rows(files: list[dict]) -> list[dict]:
             if not ours or not base or not ours.get("ok"):
                 continue
             rows.append({"model": _short(d["model"]), "dtype": d["dtype"], "batch": d["batch"], "seq": n, "base": base,
-                         "ours": ours, "speedup": (ours["tokens_per_s"] / base["tokens_per_s"]) if base.get("ok")
-                         else None, "throttled": _throttled(base, ours)})
+                         "ours": ours, "speedup": (ours.get("speedup") or ours["tokens_per_s"] / base["tokens_per_s"])
+                         if base.get("ok") else None, "throttled": _throttled(base, ours)})
     return rows
 
 
@@ -322,8 +322,8 @@ def e2e_chart(files: list[dict], theme: str) -> str:
         body.append(text.replace("</text>", f'<tspan fill="{c["muted"]}" font-size="11.5" font-weight="400">{escape(extra)}'
                                             "</tspan></text>"))
     foot = top + row_h * len(rows) + 18
-    body.append(_text(0, foot, "tokens/s of a full step (forward, backward, AdamW) on random tokens, median; PyTorch = "
-                      "SDPA + torch.optim.AdamW;", c["muted"], 12))
+    body.append(_text(0, foot, "full step (forward, backward, AdamW), random tokens; ratio = median over step pairs, "
+                      "the two run in lockstep; PyTorch = SDPA + torch.optim.AdamW;", c["muted"], 12))
     body.append(_text(0, foot + 16, "cudaintosh = optimize() + cudaintosh.AdamW; grey bar = the Mac was throttled "
                       "during the run; row label ending = tokens per sequence", c["muted"], 12))
     return _svg(width, height, body, title)

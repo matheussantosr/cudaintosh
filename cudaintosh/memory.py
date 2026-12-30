@@ -26,6 +26,7 @@ backward pass can be missed by the first; the second keeps freed blocks, so it t
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import subprocess
@@ -99,7 +100,11 @@ def run_attempt(args) -> dict:
         peak_alloc = max(peak_alloc, torch.mps.current_allocated_memory())
         peak_driver = max(peak_driver, torch.mps.driver_allocated_memory())
 
-    for _ in range(args.steps):
+    serve = getattr(args, "serve", False)
+    for i in itertools.count():
+        # --serve: the parent says when to take each step ("step" on stdin), so several backends can take turns.
+        if (sys.stdin.readline().strip() != "step") if serve else i >= args.steps:
+            break
         ids = torch.randint(0, vocab, (args.batch, args.seq), generator=gen).to("mps")
         torch.mps.synchronize()
         thermal.append(thermal_state())
@@ -113,6 +118,8 @@ def run_attempt(args) -> dict:
         sample()
         losses.append(loss.item())  # also waits for the GPU
         ms.append((time.perf_counter() - t0) * 1000)
+        if serve:
+            print(json.dumps({"step_ms": ms[-1], "thermal": thermal[-1]}), flush=True)
     report = cudaintosh.report(model)
     timed = ms[args.warmup:] or ms
     return {
@@ -275,69 +282,88 @@ def cmd_search(args) -> None:
                           "cap": args.max_seq if args.mode == "seq" else args.max_batch, "results": results})
 
 
-def _pool(parts: list[dict], warmup: int) -> dict:
-    """One backend's result from its alternating rounds: the timed steps of every round pooled together."""
+def cmd_speed(args) -> None:
+    """Tokens per second at a few lengths, the backends in lockstep: one step each in turn, in separate processes.
+
+    For each length one worker process per backend loads the model; then the parent tells them to take one training
+    step at a time, alternating, with the order flipped every step (A B, B A, ...). A fanless Mac that heats up or
+    cools down during the measurement then slows every backend alike, and each pair of neighbouring steps gives a
+    ratio. The median of those ratios is the number to trust; the absolute times carry the thermal state they were
+    measured in. Both processes are alive at the same time, so each one's peak memory is its own.
+    """
     import numpy as np
 
-    bad = next((r for r in parts if not r["ok"]), None)
-    if bad is not None:
-        return bad
-    ms = [m for r in parts for m in r["ms"][warmup:]]
-    out = dict(parts[0])
-    tokens = out["batch"] * out["seq"]
-    out.update({
-        "ms": ms, "ms_median": float(np.median(ms)), "ms_p10": float(np.percentile(ms, 10)),
-        "ms_p90": float(np.percentile(ms, 90)), "tokens_per_s": tokens / (float(np.median(ms)) / 1000),
-        "losses": [x for r in parts for x in r["losses"]],
-        "thermal": [t for r in parts for t in r["thermal"][warmup:]],
-        "peak_allocated_bytes": max(r["peak_allocated_bytes"] for r in parts),
-        "peak_driver_bytes": max(r["peak_driver_bytes"] for r in parts),
-        "round_ms_median": [r["ms_median"] for r in parts], "rounds": len(parts),
-        "thermal_before": [r.get("thermal_before") for r in parts],
-    })
-    return out
-
-
-def cmd_speed(args) -> None:
-    """Tokens per second at a few lengths, the backends interleaved in short alternating rounds.
-
-    For each length, every round runs each backend once (in a fresh process, a few warm-up steps and then
-    --steps timed ones), and the order flips every round (A B, B A, ...), so a Mac that heats up or cools down during
-    the measurement affects both alike. The ratio between backends is the number to trust; the absolute times carry
-    the thermal state they were measured in.
-    """
-    from cudaintosh.thermal import thermal_name
+    from cudaintosh.thermal import thermal_name, thermal_state
 
     rows = []
     for seq in args.lengths:
-        parts: dict[str, list] = {b: [] for b in args.backends}
-        for k in range(args.rounds):
-            order = args.backends if k % 2 == 0 else list(reversed(args.backends))
-            for backend in order:
-                if parts[backend] and not parts[backend][-1]["ok"]:
-                    continue  # out of memory once is enough
-                if backend == order[0]:  # once per round: the backends of a round run back to back
-                    wait_cool(args.cooldown, args.max_thermal)
-                state = thermal_name()
-                r = attempt(args, backend, args.batch, seq, steps=args.warmup + args.steps, warmup=args.warmup)
-                r["thermal_before"] = state
-                parts[backend].append(r)
-                print(f"  round {k + 1} {backend:<16} batch {args.batch} seq {seq:>6} (thermal {state}): "
-                      f"{describe(r)}", flush=True)
-        pooled = {b: _pool(v, args.warmup) for b, v in parts.items()}
-        rows.extend(pooled.values())
-        base = pooled[args.backends[0]]
+        wait_cool(args.cooldown, args.max_thermal)
+        state = thermal_name()
+        procs = {b: _serve(args, b, args.batch, seq) for b in args.backends}
+        steps: dict[str, list] = {b: [] for b in args.backends}
+        failed: dict[str, dict] = {}
+        for i in range(args.warmup + args.steps):
+            while thermal_state() >= 3:  # trapping or worse: wait, do not measure
+                time.sleep(5)
+            for b in (args.backends if i % 2 == 0 else list(reversed(args.backends))):
+                if b in failed:
+                    continue
+                procs[b].stdin.write("step\n")
+                procs[b].stdin.flush()
+                reply = _read_json(procs[b])
+                if "step_ms" in reply:
+                    steps[b].append(reply)
+                else:
+                    failed[b] = reply
+        results = {}
+        for b, proc in procs.items():
+            if b not in failed:
+                proc.stdin.write("done\n")
+                proc.stdin.flush()
+                r = _read_json(proc)
+            else:
+                r = failed[b]
+            proc.wait()
+            r.update({"model": args.model, "backend": b, "dtype": args.dtype, "batch": args.batch, "seq": seq,
+                      "checkpointing": args.checkpointing, "thermal_before": state})
+            if r.get("ok"):
+                timed = r["ms"][args.warmup:]
+                r.update({"ms_median": float(np.median(timed)), "ms_p10": float(np.percentile(timed, 10)),
+                          "ms_p90": float(np.percentile(timed, 90)),
+                          "tokens_per_s": args.batch * seq / (float(np.median(timed)) / 1000),
+                          "thermal": r["thermal"][args.warmup:]})
+            results[b] = r
+            print(f"  {b:<16} batch {args.batch} seq {seq:>6} (thermal {state}): {describe(r)}", flush=True)
+        base = results[args.backends[0]]
         for b in args.backends[1:]:
-            r = pooled[b]
-            if r["ok"] and base["ok"]:
-                rounds = [x / y for x, y in zip(base["round_ms_median"], r["round_ms_median"])]
-                r["speedup_vs_" + args.backends[0]] = base["ms_median"] / r["ms_median"]
-                r["round_speedups"] = rounds
-                print(f"  seq {seq}: {b} {base['ms_median'] / r['ms_median']:.2f}x vs {args.backends[0]} "
-                      f"(rounds: {', '.join(f'{x:.2f}x' for x in rounds)})", flush=True)
+            r = results[b]
+            if r.get("ok") and base.get("ok"):
+                pairs = [x / y for x, y in zip(base["ms"][args.warmup:], r["ms"][args.warmup:])]
+                r["pair_speedups"] = pairs
+                r["speedup"] = float(np.median(pairs))
+                print(f"  seq {seq}: {b} {r['speedup']:.2f}x vs {args.backends[0]} (median of {len(pairs)} step pairs, "
+                      f"p10 {np.percentile(pairs, 10):.2f}x, p90 {np.percentile(pairs, 90):.2f}x)", flush=True)
+        rows.extend(results.values())
     save(args, "speed", {"model": args.model, "dtype": args.dtype, "checkpointing": args.checkpointing,
-                         "batch": args.batch, "steps": args.steps, "warmup": args.warmup, "rounds": args.rounds,
-                         "interleaved": True, "results": rows})
+                         "batch": args.batch, "steps": args.steps, "warmup": args.warmup, "lockstep": True,
+                         "results": rows})
+
+
+def _serve(args, backend: str, batch: int, seq: int) -> subprocess.Popen:
+    env = dict(os.environ, PYTORCH_MPS_HIGH_WATERMARK_RATIO=str(args.memory_fraction),
+               PYTORCH_MPS_LOW_WATERMARK_RATIO=str(min(args.memory_fraction, 0.6)), TOKENIZERS_PARALLELISM="false")
+    cmd = [sys.executable, "-m", "cudaintosh.memory", "worker", "--serve", "--model", args.model, "--backend",
+           backend, "--dtype", args.dtype, "--batch", str(batch), "--seq", str(seq), "--warmup", "0"]
+    cmd += ["--checkpointing"] if args.checkpointing else []
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, env=env)
+
+
+def _read_json(proc: subprocess.Popen) -> dict:
+    for line in proc.stdout:
+        if line.startswith("{"):
+            return json.loads(line)
+    return {"ok": False, "oom": False, "error": f"worker exited with code {proc.wait()}"}
 
 
 def cmd_loss(args) -> None:
@@ -451,8 +477,7 @@ def main(argv=None) -> None:
                    help="search past the model's max_position_embeddings (memory only; not a trained length)")
 
     s = sub.add_parser("speed", help="tokens per second at a few lengths, backends interleaved")
-    common(s, steps=5, warmup=2)
-    s.add_argument("--rounds", type=int, default=2, help="alternating rounds per length (timed steps = rounds x steps)")
+    common(s, steps=10, warmup=3)
     s.add_argument("--lengths", type=int, nargs="+", default=[512, 1024, 2048])
 
     s = sub.add_parser("loss", help="short training run on real text: do the loss curves match?")
@@ -475,6 +500,7 @@ def main(argv=None) -> None:
         s.add_argument("--warmup", type=int, default=1)
         s.add_argument("--lr", type=float, default=1e-4)
         s.add_argument("--checkpointing", action="store_true")
+        s.add_argument("--serve", action="store_true")
 
     args = p.parse_args(argv)
     if args.cmd == "worker":
