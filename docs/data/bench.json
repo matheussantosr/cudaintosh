@@ -199,7 +199,7 @@
    ]
   },
   {
-   "backend": "cudintosh",
+   "backend": "cudaintosh",
    "config": {
     "vocab_size": 65,
     "block_size": 256,
