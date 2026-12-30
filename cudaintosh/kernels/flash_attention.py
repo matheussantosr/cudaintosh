@@ -47,31 +47,28 @@ import torch
 from cudaintosh.kernels.metal import DTYPE_SUFFIX, check, compile_library
 
 HEAD_DIMS = (32, 64, 80, 96, 128)  # head sizes the kernels are compiled for
-# SIMD groups (of 32 threads) per threadgroup for each kernel and head dim, measured on an M2. A threadgroup owns 8
-# query rows (forward, dQ) or 8 keys (dK/dV) per SIMD group. More rows per threadgroup means each block of k and v
-# loaded into threadgroup memory serves more queries; fewer means less register pressure (dK/dV keeps four rows of
-# 8 x 8 tiles per SIMD group, which matters at head dim 128).
-SIMD_GROUPS = {
-    32: {"fwd": 8, "dq": 4, "dkv": 4},
-    64: {"fwd": 8, "dq": 4, "dkv": 4},
-    80: {"fwd": 4, "dq": 4, "dkv": 2},
-    96: {"fwd": 4, "dq": 4, "dkv": 2},
-    128: {"fwd": 4, "dq": 4, "dkv": 2},
+# Launch shape of each kernel per head dim: (SIMD groups per threadgroup, keys or queries per block), tuned on an M2
+# with `python -m cudaintosh.opbench attention-tune`. A threadgroup owns 8 query rows (forward, dQ) or 8 keys (dK/dV)
+# per SIMD group, and loads blocks of keys (or queries) into threadgroup memory. More rows per threadgroup means each
+# block loaded serves more rows; bigger blocks mean fewer barriers. Two blocks of block x (head_dim + 4) float32
+# values must fit in the 32 KB of threadgroup memory.
+CONFIG = {
+    32: {"fwd": (8, 32), "dq": (4, 16), "dkv": (4, 16)},
+    64: {"fwd": (8, 32), "dq": (8, 32), "dkv": (4, 32)},
+    80: {"fwd": (8, 32), "dq": (4, 16), "dkv": (4, 16)},
+    96: {"fwd": (8, 32), "dq": (4, 16), "dkv": (4, 16)},
+    128: {"fwd": (8, 16), "dq": (4, 16), "dkv": (4, 16)},
 }
-
-
-def key_block(head_dim: int) -> int:
-    """Keys per block in the forward and dQ kernels (and queries per block in dK/dV): 32, or 16 for big heads.
-
-    Two blocks of block x (head_dim + 4) float32 values live in threadgroup memory, which is 32 KB on Apple GPUs.
-    """
-    return 32 if head_dim <= 64 else 16
-
 
 SOURCE = r"""
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
+
+// Loops over tiles have compile-time bounds (head dim / 8, block / 8). Unrolling them fully lets the compiler keep
+// every 8 x 8 tile in registers; without it the tile arrays can end up in slow memory. Measured on an M2, this one
+// line makes the forward kernel about 2.5x faster.
+#define UNROLL _Pragma("clang loop unroll(full)")
 
 // Each thread of a SIMD group holds 2 elements of an 8 x 8 simdgroup matrix: (frag_row, frag_col) and
 // (frag_row, frag_col + 1). The 4 lanes that share a row differ only in bits 0 and 3 of the lane index, so a row-wise
@@ -141,6 +138,7 @@ kernel void flash_fwd(device T* out [[buffer(0)]],
                       constant long* p [[buffer(6)]],
                       constant float& scale [[buffer(7)]],
                       uint3 tg [[threadgroup_position_in_grid]],
+                      uint3 ntg [[threadgroups_per_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
@@ -155,7 +153,10 @@ kernel void flash_fwd(device T* out [[buffer(0)]],
     const int H = int(p[P_H]), TQ = int(p[P_TQ]), TK = int(p[P_TK]);
     const bool causal = p[P_CAUSAL] != 0, has_mask = p[P_HAS_MASK] != 0;
     const int b = int(tg.z), h = int(tg.y), hk = h / (H / int(p[P_HKV]));
-    const int q0 = int(tg.x) * ROWS;
+    // With a causal mask the last query blocks have the most keys to visit. Threadgroups start roughly in order of
+    // their index, so give the first indices to the last blocks: the long ones start first and the GPU is not left
+    // waiting on a few of them at the end.
+    const int q0 = (causal ? int(ntg.x) - 1 - int(tg.x) : int(tg.x)) * ROWS;
     const int offset = TK - TQ;  // causal: query i sees keys j <= i + offset
     const float c2 = scale * M_LOG2E_F;
 
@@ -168,14 +169,15 @@ kernel void flash_fwd(device T* out [[buffer(0)]],
     const int qi = q0 + int(sg) * 8 + r;  // the query row of this thread's elements
     const bool row_ok = qi < TQ;
 
-    // This SIMD group's 8 query rows, straight from device memory into registers.
+    // This SIMD group's 8 query rows, straight from device memory into registers, multiplied once by
+    // scale * log2(e) so the scores come out of the matrix multiply already in base-2 units.
     simdgroup_float8x8 Q[DC];
     simdgroup_float8x8 O[DC];
-    for (int dc = 0; dc < DC; ++dc) {
+    UNROLL for (int dc = 0; dc < DC; ++dc) {
         float2 x = 0.0f;
         if (row_ok) {
             const device T* src = qb + long(qi) * p[P_Q_T] + dc * 8 + c;
-            x = float2(float(src[0]), float(src[1]));
+            x = float2(float(src[0]), float(src[1])) * c2;
         }
         Q[dc].thread_elements()[0] = x[0];
         Q[dc].thread_elements()[1] = x[1];
@@ -185,33 +187,39 @@ kernel void flash_fwd(device T* out [[buffer(0)]],
     float m = -INFINITY;  // running max of this row (base-2 units)
     float l = 0.0f;       // running sum of exp2(s - m)
 
-    // With a causal mask, keys after the last row's diagonal are never visible: stop there.
+    // With a causal mask, keys after the last row's diagonal are never visible: stop there. Blocks that end before
+    // the first row's diagonal (k_diag) are fully visible to every row and skip the per-element mask test.
     const int k_end = causal ? min(TK, q0 + ROWS + offset) : TK;
+    const int k_diag = causal ? q0 + offset : TK;
     for (int k0 = 0; k0 < k_end; k0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);  // everyone is done with the previous block
         load_tile<T, D, LD, NTHREADS>(ks, kb, p[P_K_T], k0, BK, TK, tid);
         load_tile<T, D, LD, NTHREADS>(vs, vb, p[P_V_T], k0, BK, TK, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool need_mask = has_mask || k0 + BK > k_diag || k0 + BK > TK || q0 + ROWS > TQ;
 
         // S = Q K^T. A transposed load of an 8 x 8 piece of the key block gives the (dims x keys) operand.
         simdgroup_float8x8 S[KC];
-        for (int kc = 0; kc < KC; ++kc) {
+        UNROLL for (int kc = 0; kc < KC; ++kc) {
             S[kc] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (int dc = 0; dc < DC; ++dc) {
+            UNROLL for (int dc = 0; dc < DC; ++dc) {
                 simdgroup_float8x8 kt;
                 simdgroup_load(kt, ks + kc * 8 * LD + dc * 8, LD, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(S[kc], Q[dc], kt, S[kc]);
             }
         }
 
-        // Scale and mask in registers, then the online softmax update for this row.
+        // Mask in registers (only where needed), then the online softmax update for this row.
         float bmax = -INFINITY;
-        for (int kc = 0; kc < KC; ++kc) {
-            for (int e = 0; e < 2; ++e) {
-                int j = k0 + kc * 8 + c + e;
-                bool visible = row_ok && j < TK && (!causal || j <= qi + offset) && (!has_mask || mb[j] != 0);
-                float s = visible ? S[kc].thread_elements()[e] * c2 : -INFINITY;
-                S[kc].thread_elements()[e] = s;
+        UNROLL for (int kc = 0; kc < KC; ++kc) {
+            UNROLL for (int e = 0; e < 2; ++e) {
+                float s = S[kc].thread_elements()[e];
+                if (need_mask) {
+                    int j = k0 + kc * 8 + c + e;
+                    bool visible = row_ok && j < TK && (!causal || j <= qi + offset) && (!has_mask || mb[j] != 0);
+                    s = visible ? s : -INFINITY;
+                    S[kc].thread_elements()[e] = s;
+                }
                 bmax = max(bmax, s);
             }
         }
@@ -220,8 +228,8 @@ kernel void flash_fwd(device T* out [[buffer(0)]],
         float m_use = m_new == -INFINITY ? 0.0f : m_new;
         float alpha = exp2(m - m_use);  // rescales what was accumulated against the old max
         float bsum = 0.0f;
-        for (int kc = 0; kc < KC; ++kc) {
-            for (int e = 0; e < 2; ++e) {
+        UNROLL for (int kc = 0; kc < KC; ++kc) {
+            UNROLL for (int e = 0; e < 2; ++e) {
                 float pv = exp2(S[kc].thread_elements()[e] - m_use);
                 S[kc].thread_elements()[e] = pv;  // S now holds the unnormalised probabilities P
                 bsum += pv;
@@ -231,9 +239,9 @@ kernel void flash_fwd(device T* out [[buffer(0)]],
         m = m_new;
 
         // O = alpha * O + P V
-        for (int dc = 0; dc < DC; ++dc) {
+        UNROLL for (int dc = 0; dc < DC; ++dc) {
             O[dc].thread_elements() *= alpha;
-            for (int kc = 0; kc < KC; ++kc) {
+            UNROLL for (int kc = 0; kc < KC; ++kc) {
                 simdgroup_float8x8 vt;
                 simdgroup_load(vt, vs + kc * 8 * LD + dc * 8, LD);
                 simdgroup_multiply_accumulate(O[dc], S[kc], vt, O[dc]);
@@ -244,7 +252,7 @@ kernel void flash_fwd(device T* out [[buffer(0)]],
     if (row_ok) {
         float inv = l > 0.0f ? 1.0f / l : 0.0f;  // a row with no visible key outputs 0
         device T* dst = out + b * p[P_O_B] + h * p[P_O_H] + long(qi) * p[P_O_T] + c;
-        for (int dc = 0; dc < DC; ++dc) {
+        UNROLL for (int dc = 0; dc < DC; ++dc) {
             dst[dc * 8] = T(O[dc].thread_elements()[0] * inv);
             dst[dc * 8 + 1] = T(O[dc].thread_elements()[1] * inv);
         }
@@ -270,6 +278,7 @@ kernel void flash_bwd_dq(device T* dq [[buffer(0)]],
                          constant long* p [[buffer(8)]],
                          constant float& scale [[buffer(9)]],
                          uint3 tg [[threadgroup_position_in_grid]],
+                         uint3 ntg [[threadgroups_per_grid]],
                          uint tid [[thread_index_in_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
@@ -284,7 +293,7 @@ kernel void flash_bwd_dq(device T* dq [[buffer(0)]],
     const int H = int(p[P_H]), TQ = int(p[P_TQ]), TK = int(p[P_TK]);
     const bool causal = p[P_CAUSAL] != 0, has_mask = p[P_HAS_MASK] != 0;
     const int b = int(tg.z), h = int(tg.y), hk = h / (H / int(p[P_HKV]));
-    const int q0 = int(tg.x) * ROWS;
+    const int q0 = (causal ? int(ntg.x) - 1 - int(tg.x) : int(tg.x)) * ROWS;  // long blocks first, as in the forward
     const int offset = TK - TQ;
     const float c2 = scale * M_LOG2E_F;
 
@@ -302,7 +311,7 @@ kernel void flash_bwd_dq(device T* dq [[buffer(0)]],
     const float dlt = row_ok ? delta[row_index] : 0.0f;
 
     simdgroup_float8x8 Q[DC], G[DC], dQ[DC];  // G = this row block of dO
-    for (int dc = 0; dc < DC; ++dc) {
+    UNROLL for (int dc = 0; dc < DC; ++dc) {
         float2 x = 0.0f, g = 0.0f;
         if (row_ok) {
             const device T* qs = qb + long(qi) * p[P_Q_T] + dc * 8 + c;
@@ -318,17 +327,19 @@ kernel void flash_bwd_dq(device T* dq [[buffer(0)]],
     }
 
     const int k_end = causal ? min(TK, q0 + ROWS + offset) : TK;
+    const int k_diag = causal ? q0 + offset : TK;
     for (int k0 = 0; k0 < k_end; k0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         load_tile<T, D, LD, NTHREADS>(ks, kb, p[P_K_T], k0, BK, TK, tid);
         load_tile<T, D, LD, NTHREADS>(vs, vb, p[P_V_T], k0, BK, TK, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool need_mask = has_mask || k0 + BK > k_diag || k0 + BK > TK || q0 + ROWS > TQ;
 
         simdgroup_float8x8 S[KC], dP[KC];
-        for (int kc = 0; kc < KC; ++kc) {
+        UNROLL for (int kc = 0; kc < KC; ++kc) {
             S[kc] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             dP[kc] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (int dc = 0; dc < DC; ++dc) {
+            UNROLL for (int dc = 0; dc < DC; ++dc) {
                 simdgroup_float8x8 kt, vt;
                 simdgroup_load(kt, ks + kc * 8 * LD + dc * 8, LD, ulong2(0, 0), true);
                 simdgroup_load(vt, vs + kc * 8 * LD + dc * 8, LD, ulong2(0, 0), true);
@@ -337,17 +348,18 @@ kernel void flash_bwd_dq(device T* dq [[buffer(0)]],
             }
         }
         // dS = P * (dP - Delta), written over S.
-        for (int kc = 0; kc < KC; ++kc) {
-            for (int e = 0; e < 2; ++e) {
+        UNROLL for (int kc = 0; kc < KC; ++kc) {
+            UNROLL for (int e = 0; e < 2; ++e) {
                 int j = k0 + kc * 8 + c + e;
-                bool visible = row_ok && j < TK && (!causal || j <= qi + offset) && (!has_mask || mb[j] != 0);
+                bool visible = !need_mask || (row_ok && j < TK && (!causal || j <= qi + offset) &&
+                                              (!has_mask || mb[j] != 0));
                 float pv = visible ? exp2(S[kc].thread_elements()[e] * c2 - L) : 0.0f;
                 S[kc].thread_elements()[e] = pv * (dP[kc].thread_elements()[e] - dlt);
             }
         }
         // dQ += dS K (the key block, not transposed: keys x dims).
-        for (int dc = 0; dc < DC; ++dc) {
-            for (int kc = 0; kc < KC; ++kc) {
+        UNROLL for (int dc = 0; dc < DC; ++dc) {
+            UNROLL for (int kc = 0; kc < KC; ++kc) {
                 simdgroup_float8x8 kd;
                 simdgroup_load(kd, ks + kc * 8 * LD + dc * 8, LD);
                 simdgroup_multiply_accumulate(dQ[dc], S[kc], kd, dQ[dc]);
@@ -357,7 +369,7 @@ kernel void flash_bwd_dq(device T* dq [[buffer(0)]],
 
     if (row_ok) {
         device T* dst = dq + b * p[P_Q_B] + h * p[P_Q_H] + long(qi) * p[P_Q_T] + c;
-        for (int dc = 0; dc < DC; ++dc) {
+        UNROLL for (int dc = 0; dc < DC; ++dc) {
             dst[dc * 8] = T(dQ[dc].thread_elements()[0] * scale);
             dst[dc * 8 + 1] = T(dQ[dc].thread_elements()[1] * scale);
         }
@@ -409,7 +421,7 @@ kernel void flash_bwd_dkv(device T* dk [[buffer(0)]],
     const device T* kb = k + b * p[P_K_B] + hk * p[P_K_H];
     const device T* vb = v + b * p[P_V_B] + hk * p[P_V_H];
     simdgroup_float8x8 K[DC], V[DC], dK[DC], dV[DC];
-    for (int dc = 0; dc < DC; ++dc) {
+    UNROLL for (int dc = 0; dc < DC; ++dc) {
         float2 x = 0.0f, y = 0.0f;
         if (kj < TK) {
             const device T* ksrc = kb + long(kj) * p[P_K_T] + dc * 8 + c;
@@ -432,6 +444,9 @@ kernel void flash_bwd_dkv(device T* dk [[buffer(0)]],
         const device T* gb = dout + b * p[P_O_B] + hq * p[P_O_H];
         const long stats = (long(b) * H + hq) * TQ;
         for (int q0 = q_start; q0 < TQ; q0 += BQ) {
+            // Every query of this block sees every key of the threadgroup (no mask test needed) when the block
+            // starts after the last key's diagonal and nothing is out of range.
+            const bool need_mask = has_mask || k0 + ROWS > TK || q0 + BQ > TQ || (causal && k0 + ROWS - 1 > q0 + offset);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             load_tile<T, D, LD, NTHREADS>(qs, qb, p[P_Q_T], q0, BQ, TQ, tid);
             load_tile<T, D, LD, NTHREADS>(gs, gb, p[P_O_T], q0, BQ, TQ, tid);
@@ -444,10 +459,10 @@ kernel void flash_bwd_dkv(device T* dk [[buffer(0)]],
 
             // S^T = K Q^T (8 keys x BQ queries per SIMD group), then P^T in place.
             simdgroup_float8x8 S[QC], dP[QC];
-            for (int qc = 0; qc < QC; ++qc) {
+            UNROLL for (int qc = 0; qc < QC; ++qc) {
                 S[qc] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 dP[qc] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                for (int dc = 0; dc < DC; ++dc) {
+                UNROLL for (int dc = 0; dc < DC; ++dc) {
                     simdgroup_float8x8 qt, gt;
                     simdgroup_load(qt, qs + qc * 8 * LD + dc * 8, LD, ulong2(0, 0), true);
                     simdgroup_load(gt, gs + qc * 8 * LD + dc * 8, LD, ulong2(0, 0), true);
@@ -455,18 +470,18 @@ kernel void flash_bwd_dkv(device T* dk [[buffer(0)]],
                     simdgroup_multiply_accumulate(dP[qc], V[dc], gt, dP[qc]);
                 }
             }
-            for (int qc = 0; qc < QC; ++qc) {
-                for (int e = 0; e < 2; ++e) {
+            UNROLL for (int qc = 0; qc < QC; ++qc) {
+                UNROLL for (int e = 0; e < 2; ++e) {
                     int i = qc * 8 + c + e;  // query index inside the block
-                    bool visible = key_ok && q0 + i < TQ && (!causal || kj <= q0 + i + offset);
+                    bool visible = !need_mask || (key_ok && q0 + i < TQ && (!causal || kj <= q0 + i + offset));
                     float pv = visible ? exp2(S[qc].thread_elements()[e] * c2 - ls[i]) : 0.0f;
                     S[qc].thread_elements()[e] = pv;                                   // P^T
                     dP[qc].thread_elements()[e] = pv * (dP[qc].thread_elements()[e] - ds[i]);  // dS^T
                 }
             }
             // dV += P^T dO and dK += dS^T Q, with the query block as (queries x dims), not transposed.
-            for (int dc = 0; dc < DC; ++dc) {
-                for (int qc = 0; qc < QC; ++qc) {
+            UNROLL for (int dc = 0; dc < DC; ++dc) {
+                UNROLL for (int qc = 0; qc < QC; ++qc) {
                     simdgroup_float8x8 gd, qd;
                     simdgroup_load(gd, gs + qc * 8 * LD + dc * 8, LD);
                     simdgroup_load(qd, qs + qc * 8 * LD + dc * 8, LD);
@@ -480,7 +495,7 @@ kernel void flash_bwd_dkv(device T* dk [[buffer(0)]],
     if (kj < TK) {
         device T* kdst = dk + b * p[P_K_B] + hk * p[P_K_H] + long(kj) * p[P_K_T] + c;
         device T* vdst = dv + b * p[P_V_B] + hk * p[P_V_H] + long(kj) * p[P_V_T] + c;
-        for (int dc = 0; dc < DC; ++dc) {
+        UNROLL for (int dc = 0; dc < DC; ++dc) {
             kdst[dc * 8] = T(dK[dc].thread_elements()[0] * scale);
             kdst[dc * 8 + 1] = T(dK[dc].thread_elements()[1] * scale);
             vdst[dc * 8] = T(dV[dc].thread_elements()[0]);
@@ -493,31 +508,32 @@ kernel void flash_bwd_dkv(device T* dk [[buffer(0)]],
 # Metal templates are not visible from Python, so each (kernel, dtype, head dim) gets a concrete name such as
 # flash_fwd_half_64. The source is compiled once per head dim, the first time that head dim is used.
 INSTANTIATE = r"""
-template [[host_name("flash_fwd_{T}_{D}")]] kernel void flash_fwd<{T}, {D}, {B}, {FWD}>(
+template [[host_name("flash_fwd_{T}_{D}")]] kernel void flash_fwd<{T}, {D}, {FWD_B}, {FWD}>(
     device {T}*, device float*, const device {T}*, const device {T}*, const device {T}*, const device uchar*,
-    constant long*, constant float&, uint3, uint, uint, uint);
-template [[host_name("flash_bwd_dq_{T}_{D}")]] kernel void flash_bwd_dq<{T}, {D}, {B}, {DQ}>(
+    constant long*, constant float&, uint3, uint3, uint, uint, uint);
+template [[host_name("flash_bwd_dq_{T}_{D}")]] kernel void flash_bwd_dq<{T}, {D}, {DQ_B}, {DQ}>(
     device {T}*, const device {T}*, const device {T}*, const device {T}*, const device {T}*, const device float*,
-    const device float*, const device uchar*, constant long*, constant float&, uint3, uint, uint, uint);
-template [[host_name("flash_bwd_dkv_{T}_{D}")]] kernel void flash_bwd_dkv<{T}, {D}, {B}, {DKV}>(
+    const device float*, const device uchar*, constant long*, constant float&, uint3, uint3, uint, uint, uint);
+template [[host_name("flash_bwd_dkv_{T}_{D}")]] kernel void flash_bwd_dkv<{T}, {D}, {DKV_B}, {DKV}>(
     device {T}*, device {T}*, const device {T}*, const device {T}*, const device {T}*, const device {T}*,
     const device float*, const device float*, const device uchar*, constant long*, constant float&, uint3, uint, uint,
     uint);
 """
 
 
-def _library(head_dim: int):
-    groups = SIMD_GROUPS[head_dim]
+def _library(head_dim: int, config: dict | None = None):
+    config = config or CONFIG[head_dim]
     parts = [SOURCE]
     for t in DTYPE_SUFFIX.values():
-        parts.append(INSTANTIATE.format(T=t, D=head_dim, B=key_block(head_dim), FWD=groups["fwd"], DQ=groups["dq"],
-                                        DKV=groups["dkv"]))
+        parts.append(INSTANTIATE.format(T=t, D=head_dim, FWD=config["fwd"][0], FWD_B=config["fwd"][1],
+                                        DQ=config["dq"][0], DQ_B=config["dq"][1], DKV=config["dkv"][0],
+                                        DKV_B=config["dkv"][1]))
     return compile_library("\n".join(parts))
 
 
 def _launch(kernel: str, head_dim: int, rows: int, heads: int, batch: int) -> dict:
     """Grid and threadgroup size for one kernel: one threadgroup per (block of rows, head, batch element)."""
-    nsg = SIMD_GROUPS[head_dim][kernel]
+    nsg = CONFIG[head_dim][kernel][0]
     blocks = math.ceil(rows / (nsg * 8))
     return {"threads": (blocks * nsg * 32, heads, batch), "group_size": (nsg * 32, 1, 1)}
 

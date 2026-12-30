@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -143,9 +144,69 @@ def sweep_softmax(dtype: torch.dtype, out: Path | None) -> None:
         print(f"saved {out}")
 
 
+def tune_attention(dtype: torch.dtype, head_dims: list[int], seq: int) -> None:
+    """Time every launch shape (SIMD groups, block size) of each blocked attention kernel and print the fastest.
+
+    Shapes are SmolLM2-like (batch 1, 9 query heads, 3 k/v heads; 8 and 8 for head dim 128). Configurations are timed
+    in alternating rounds and the minimum is kept, so a Mac that heats up during the run does not favour the first
+    ones. Copy the winners into CONFIG in cudaintosh/kernels/flash_attention.py.
+    """
+    from cudaintosh.kernels import flash_attention as fa
+    from cudaintosh.thermal import thermal_name
+
+    for D in head_dims:
+        H, HKV = (8, 8) if D == 128 else (9, 3)
+        q = torch.randn(1, H, seq, D, device="mps", dtype=dtype)
+        k, v = (torch.randn(1, HKV, seq, D, device="mps", dtype=dtype) for _ in range(2))
+        g = torch.randn(1, H, seq, D, device="mps", dtype=dtype)
+        scale = D ** -0.5
+        out, lse = fa.flash_forward(q, k, v, True, None, scale)
+        delta = (g.float() * out.float()).sum(-1).contiguous()
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        mask = fa._mask_arg(None, q.device)
+        params = fa._params(q, k, v, g, True, None)
+        original = dict(fa.CONFIG[D])
+        blocks = [b for b in (16, 32, 64) if 2 * b * (D + 4) * 4 + 2 * b * 4 <= 32768]
+        for kernel in ("fwd", "dq", "dkv"):
+            calls = {}
+            for nsg in (2, 4, 8):
+                for blk in blocks:
+                    config = dict(original, **{kernel: (nsg, blk)})
+                    lib = fa._library(D, config)
+                    name = {"fwd": "flash_fwd", "dq": "flash_bwd_dq", "dkv": "flash_bwd_dkv"}[kernel]
+                    fn = getattr(lib, f"{name}_{fa.DTYPE_SUFFIX[dtype]}_{D}")
+                    rows, heads = (seq, HKV) if kernel == "dkv" else (seq, H)
+                    launch = {"threads": (math.ceil(rows / (nsg * 8)) * nsg * 32, heads, 1),
+                              "group_size": (nsg * 32, 1, 1)}
+                    if kernel == "fwd":
+                        args = (out, lse, q, k, v, mask, params, scale)
+                    elif kernel == "dq":
+                        args = (dq, q, k, v, g, lse, delta, mask, params, scale)
+                    else:
+                        args = (dk, dv, q, k, v, g, lse, delta, mask, params, scale)
+                    calls[(nsg, blk)] = (lambda fn=fn, args=args, launch=launch: fn(*args, **launch))
+            best = {key: float("inf") for key in calls}
+            for _ in range(3):  # rounds
+                for key, fn in calls.items():
+                    for _ in range(2):
+                        fn()
+                    torch.mps.synchronize()
+                    t0 = time.perf_counter()
+                    for _ in range(5):
+                        fn()
+                    torch.mps.synchronize()
+                    best[key] = min(best[key], (time.perf_counter() - t0) / 5 * 1000)
+            ranking = sorted(best.items(), key=lambda kv: kv[1])
+            text = "  ".join(f"{n}x{b}: {t:.2f}" for (n, b), t in ranking)
+            print(f"head dim {D:>3} {str(dtype).split('.')[-1]:<9} {kernel:<4} current {original[kernel]}  "
+                  f"best {ranking[0][0]}   {text}   ({thermal_name()})", flush=True)
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("op", choices=["gelu", "softmax", "sweep"])
+    p.add_argument("op", choices=["gelu", "softmax", "sweep", "attention-tune"])
+    p.add_argument("--head-dims", type=int, nargs="+", default=[64, 128], help="attention-tune only")
+    p.add_argument("--seq", type=int, default=2048, help="attention-tune only")
     p.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
     p.add_argument("--out", type=Path, help="sweep only: save the results as JSON here")
     args = p.parse_args(argv)
@@ -153,6 +214,8 @@ def main(argv=None) -> None:
     dtype = getattr(torch, args.dtype)
     if args.op == "sweep":
         sweep_softmax(dtype, args.out)
+    elif args.op == "attention-tune":
+        tune_attention(dtype, args.head_dims, args.seq)
     else:
         {"gelu": bench_gelu, "softmax": bench_softmax}[args.op](dtype)
 
