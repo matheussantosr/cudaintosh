@@ -2,12 +2,15 @@
 
     python -m cudintosh.opbench gelu
     python -m cudintosh.opbench softmax --dtype float16
+    python -m cudintosh.opbench sweep --out runs/softmax-sweep.json   # context lengths 128 to 2048, for the charts
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import time
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -74,13 +77,70 @@ def bench_softmax(dtype: torch.dtype) -> None:
                   f"{t_ref / t_ours:>8.2f}x")
 
 
+def timeit_pair(ref, ours, iters: int, rounds: int = 7) -> tuple[float, float]:
+    """Like timeit for two functions, alternating them round by round so a machine that heats up slows both alike."""
+    for fn in (ref, ours):
+        for _ in range(5):
+            fn()
+    torch.mps.synchronize()
+    samples = ([], [])
+    for _ in range(rounds):
+        for fn, out in zip((ref, ours), samples):
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                fn()
+            torch.mps.synchronize()
+            out.append((time.perf_counter() - t0) / iters * 1000)
+    return tuple(sorted(s)[len(s) // 2] for s in samples)
+
+
+def sweep_softmax(dtype: torch.dtype, out: Path | None) -> None:
+    """Fused softmax against PyTorch's scale + masked_fill + softmax, forward + backward, at growing context length.
+
+    The number of tokens per batch stays at 8192 (batch x T), as in the small GPT, with 6 heads.
+    """
+    from cudintosh.bench import versions
+    from cudintosh.kernels.softmax import causal_mask, causal_softmax, causal_softmax_reference
+    from cudintosh.thermal import thermal_name
+
+    rows = []
+    print(f"{'shape':<22}{'torch ms':>10}{'metal ms':>10}{'speedup':>9}  thermal")
+    for T in (128, 256, 512, 1024, 2048):
+        shape = (8192 // T, 6, T, T)
+        s = torch.randn(shape, device="mps", dtype=dtype, requires_grad=True)
+        g = torch.randn(shape, device="mps", dtype=dtype)
+        mask = causal_mask(T, T, "mps")
+        scale = 0.125
+        t_ref, t_ours = timeit_pair(
+            lambda: torch.autograd.grad(causal_softmax_reference(s, scale, mask), s, g),
+            lambda: torch.autograd.grad(causal_softmax(s, scale), s, g),
+            iters=max(2, 400 // T),
+        )
+        state = thermal_name()
+        rows.append({"shape": list(shape), "context": T, "torch_ms": t_ref, "cudintosh_ms": t_ours, "thermal": state})
+        print(f"{str(shape):<22}{t_ref:>10.3f}{t_ours:>10.3f}{t_ref / t_ours:>8.2f}x  {state}", flush=True)
+        del s, g
+        torch.mps.empty_cache()
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        meta = {"machine": versions(), "date": time.strftime("%Y-%m-%d"), "dtype": str(dtype).split(".")[-1],
+                "op": "scale + causal mask + softmax, forward + backward"}
+        out.write_text(json.dumps({**meta, "rows": rows}, indent=1))
+        print(f"saved {out}")
+
+
 def main(argv=None) -> None:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("op", choices=["gelu", "softmax"])
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("op", choices=["gelu", "softmax", "sweep"])
     p.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
+    p.add_argument("--out", type=Path, help="sweep only: save the results as JSON here")
     args = p.parse_args(argv)
     print(f"torch {torch.__version__}")
-    {"gelu": bench_gelu, "softmax": bench_softmax}[args.op](getattr(torch, args.dtype))
+    dtype = getattr(torch, args.dtype)
+    if args.op == "sweep":
+        sweep_softmax(dtype, args.out)
+    else:
+        {"gelu": bench_gelu, "softmax": bench_softmax}[args.op](dtype)
 
 
 if __name__ == "__main__":

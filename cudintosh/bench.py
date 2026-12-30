@@ -185,7 +185,8 @@ def main(argv=None) -> None:
     print_table(results)
     out = args.out or RUNS_DIR / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"machine": info, "preset": args.preset, "results": results}, indent=1))
+    out.write_text(json.dumps({"machine": info, "date": time.strftime("%Y-%m-%d"), "preset": args.preset,
+                               "results": results}, indent=1))
     print(f"\nsaved {out}")
 
 
