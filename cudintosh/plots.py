@@ -148,8 +148,8 @@ def sweep_chart(data: dict, theme: str) -> str:
         body.append(_bar_v(cx - bar_w / 2, y, bar_w, top + plot_h - y, c["accent"]))
         body.append(_text(cx, y - 8, f"{s:.1f}x", c["text"], 14, "middle", 600))
         body.append(_text(cx, top + plot_h + 20, f"T = {r['context']}", c["text"], 13, "middle"))
-    body.append(_text(left, height - 6, "context length T; PyTorch time / cudintosh time, the two timed alternately; dashed line = same speed",
-                      c["muted"], 12))
+    note = "context length T; PyTorch time / cudintosh time, the two timed alternately; dashed line = same speed"
+    body.append(_text(left, height - 6, note, c["muted"], 12))
     return _svg(width, height, body, title)
 
 

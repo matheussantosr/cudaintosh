@@ -93,7 +93,8 @@ def optimize(model: nn.Module, *, attention: bool = True, gelu: bool = True, ver
         try:
             out = compiled_forward(*args, **kwargs)
         except Exception as e:  # noqa: BLE001 - any tracing failure means: leave the model alone
-            restore(f"model unchanged, torch.compile could not trace it ({type(e).__name__}: {e})")
+            first_line = (str(e).strip().splitlines() or [""])[0]
+            restore(f"model unchanged, torch.compile could not trace it ({type(e).__name__}: {first_line})")
             warnings.warn(str(report), stacklevel=2)
             return original_forward(*args, **kwargs)
         if report.replaced:
@@ -332,8 +333,10 @@ def _rewrite_gelu(node, report: Report) -> None:
 
 
 def _is_call(node, method: str, functions) -> bool:
-    return isinstance(node, torch.fx.Node) and (
-        (node.op == "call_method" and node.target == method) or (node.op == "call_function" and node.target in functions)
+    if not isinstance(node, torch.fx.Node):
+        return False
+    return (node.op == "call_method" and node.target == method) or (
+        node.op == "call_function" and node.target in functions
     )
 
 

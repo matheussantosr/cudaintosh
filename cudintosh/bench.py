@@ -32,13 +32,16 @@ EXTRA_BACKENDS = ["cudintosh", "mps-sdpa", "mlx-sdpa", "mlx-compiled", "mps-meta
 RUNS_DIR = Path("runs")  # relative to where you run the bench, so the JSON is easy to find
 
 
+def _sysctl(name: str) -> str:
+    return subprocess.run(["sysctl", "-n", name], capture_output=True, text=True).stdout.strip()
+
+
 def versions() -> dict:
+    """Machine and library versions, saved with every result so numbers always carry their conditions."""
     out = {"python": platform.python_version(), "macos": platform.mac_ver()[0]}
     try:
-        out["chip"] = subprocess.run(
-            ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True
-        ).stdout.strip()
-        out["ram_gb"] = round(int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30)
+        out["chip"] = _sysctl("machdep.cpu.brand_string")
+        out["ram_gb"] = round(int(_sysctl("hw.memsize")) / 2**30)
     except Exception:
         pass
     for mod in ("torch", "mlx.core", "numpy"):
@@ -70,7 +73,8 @@ def run_worker(backend: str, args) -> dict:
         r["thermal"] = thermal_state()
         records.append(r)
         if r["step"] % max(1, args.steps // 10) == 0 or r["step"] == args.steps - 1:
-            print(f"  [{backend}] step {r['step']:4d}  loss {r['loss']:.4f}  {r['ms']:8.1f} ms", file=sys.stderr, flush=True)
+            print(f"  [{backend}] step {r['step']:4d}  loss {r['loss']:.4f}  {r['ms']:8.1f} ms",
+                  file=sys.stderr, flush=True)
 
     tokens_per_step = cfg.batch_size * cfg.block_size
     summary = train.summarize(records, args.warmup, tokens_per_step)
@@ -84,7 +88,7 @@ def run_worker(backend: str, args) -> dict:
 
         mem = {
             "peak_gpu_bytes": max(r["mem"] for r in records),
-            "gpu_mem_kind": "max of torch.mps.current_allocated_memory sampled after forward, backward and optimizer step",
+            "gpu_mem_kind": "max of torch.mps.current_allocated_memory after forward, backward and optimizer step",
             "driver_bytes_end": torch.mps.driver_allocated_memory(),
         }
     else:
@@ -120,7 +124,8 @@ def fmt_bytes(n) -> str:
 
 def print_table(results: list[dict]) -> None:
     base = next((r for r in results if r["backend"] == "mps"), None)
-    hdr = f"{'backend':<16}{'ms/step':>10}{'p10-p90':>16}{'tok/s':>10}{'vs mps':>8}{'gpu mem':>10}{'rss':>10}{'loss':>8}{'cool':>7}"
+    hdr = (f"{'backend':<16}{'ms/step':>10}{'p10-p90':>16}{'tok/s':>10}{'vs mps':>8}{'gpu mem':>10}{'rss':>10}"
+           f"{'loss':>8}{'cool':>7}")
     print(hdr)
     print("-" * len(hdr))
     for r in results:
@@ -131,7 +136,8 @@ def print_table(results: list[dict]) -> None:
         spread = f"{r['ms_p10']:.1f}-{r['ms_p90']:.1f}"
         print(
             f"{r['backend']:<16}{r['ms_median']:>10.1f}{spread:>16}{r['tokens_per_s']:>10,.0f}{speed:>8}"
-            f"{fmt_bytes(r.get('peak_gpu_bytes')):>10}{fmt_bytes(r['peak_rss_bytes']):>10}{r['loss_last10_mean']:>8.3f}{r['nominal_share']:>7.0%}"
+            f"{fmt_bytes(r.get('peak_gpu_bytes')):>10}{fmt_bytes(r['peak_rss_bytes']):>10}"
+            f"{r['loss_last10_mean']:>8.3f}{r['nominal_share']:>7.0%}"
         )
 
 

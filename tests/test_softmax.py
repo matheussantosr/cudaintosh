@@ -8,7 +8,9 @@ from cudintosh.kernels.softmax import causal_softmax, causal_softmax_reference
 pytestmark = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple Silicon GPU")
 
 # (batch, heads, Tq, Tk): the small GPT's shape, odd sizes, rows shorter than a SIMD group, Tk > Tq.
-SHAPES = [(32, 6, 256, 256), (2, 3, 7, 7), (1, 1, 1, 1), (3, 2, 33, 33), (2, 4, 100, 100), (2, 2, 5, 12), (1, 1, 1000, 1000)]
+SHAPES = [
+    (32, 6, 256, 256), (2, 3, 7, 7), (1, 1, 1, 1), (3, 2, 33, 33), (2, 4, 100, 100), (2, 2, 5, 12), (1, 1, 1000, 1000),
+]
 
 
 @pytest.mark.parametrize("shape", SHAPES)

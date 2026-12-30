@@ -7,8 +7,9 @@ Two views:
 
 1. Synchronous per-op timing. A TorchDispatchMode runs every aten op (forward, backward and optimizer) and calls
    torch.mps.synchronize() after each one, so the wall time of the op is roughly its GPU time plus one round trip.
-   The round trip (a one-element op plus a sync) is measured and subtracted, so tiny ops come out near zero. This makes the step slower overall, but it shows which ops the
-   GPU time goes to, which the CPU-side profiler cannot do on mps (kernels run asynchronously).
+   The round trip (a one-element op plus a sync) is measured and subtracted, so tiny ops come out near zero. This
+   makes the step slower overall, but it shows which ops the GPU time goes to, which the CPU-side profiler cannot
+   do on mps (kernels run asynchronously).
 2. CPU fallbacks. The same mode records any op that receives or returns a CPU tensor while the model is on mps,
    and the run is done with PYTORCH_ENABLE_MPS_FALLBACK=1 so ops without an mps kernel warn instead of failing.
 
@@ -150,7 +151,8 @@ def main(argv=None) -> None:
 
     total = sum(timer.times.values())
     print(f"preset {args.preset}, sdpa={args.sdpa}, fused_adam={args.fused_adam}, {args.steps} steps")
-    print(f"plain step: {plain_ms:.1f} ms   step with sync after every op: {total / args.steps * 1000:.1f} ms of op time "
+    print(f"plain step: {plain_ms:.1f} ms   "
+          f"step with sync after every op: {total / args.steps * 1000:.1f} ms of op time "
           f"(after subtracting a {timer.sync_cost * 1e6:.0f} us round trip per op)")
     n_ops = sum(timer.counts.values()) / args.steps
     print(f"GPU-launching aten ops per step: {n_ops:.0f}\n")
