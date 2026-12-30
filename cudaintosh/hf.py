@@ -261,24 +261,42 @@ SWIGLU_MLP_CLASSES = {"LlamaMLP", "Qwen2MLP", "Qwen3MLP", "MistralMLP"}
 ROPE_ATTENTION_CLASSES = {"LlamaAttention", "Qwen2Attention", "Qwen3Attention", "MistralAttention"}
 
 
-def _install_norms(model, report) -> int:
+# The norms are switched by changing the module's class to a subclass whose forward runs the kernel, not by setting
+# `module.forward` on the instance: transformers 5 marks its RMSNorm classes for Hugging Face "kernels"
+# (@use_kernel_forward_from_hub), and every `model.train()` / `model.eval()` then resets those modules' forward by
+# deleting the instance attribute, which silently undid an instance-level replacement. A class-level forward stays.
+_NORM_SUBCLASSES: dict[type, type] = {}
+
+
+def _norm_subclass(cls: type) -> type:
+    """A subclass of an RMSNorm class with the same name, whose forward runs the Metal RMSNorm when it can."""
     from cudaintosh.kernels.metal import supported
     from cudaintosh.kernels.rmsnorm import rms_norm
 
+    sub = _NORM_SUBCLASSES.get(cls)
+    if sub is None:
+        def forward(self, hidden_states):
+            if supported(hidden_states) and hidden_states.dtype == self.weight.dtype:
+                return rms_norm(hidden_states, self.weight, self.variance_epsilon)
+            report = self.__dict__.get("_cudaintosh_report")
+            if report is not None:
+                report.fallbacks[f"RMSNorm: input {hidden_states.dtype} on {hidden_states.device.type}, weight "
+                                 f"{self.weight.dtype}"] += 1
+            return cls.forward(self, hidden_states)
+
+        sub = type(cls.__name__, (cls,), {"forward": forward, "_cudaintosh": True, "__module__": cls.__module__,
+                                          "__doc__": cls.__doc__})
+        _NORM_SUBCLASSES[cls] = sub
+    return sub
+
+
+def _install_norms(model, report) -> int:
     count = 0
     for module in model.modules():
-        if type(module).__name__ not in RMSNORM_CLASSES or "forward" in module.__dict__:
+        if type(module).__name__ not in RMSNORM_CLASSES or getattr(type(module), "_cudaintosh", False):
             continue
-        original = module.forward
-
-        def forward(hidden_states, _m=module, _original=original):
-            if supported(hidden_states) and hidden_states.dtype == _m.weight.dtype:
-                return rms_norm(hidden_states, _m.weight, _m.variance_epsilon)
-            report.fallbacks[f"RMSNorm: input {hidden_states.dtype} on {hidden_states.device.type}, weight "
-                             f"{_m.weight.dtype}"] += 1
-            return _original(hidden_states)
-
-        module.forward = forward
+        module.__class__ = _norm_subclass(type(module))
+        module._cudaintosh_report = report
         count += 1
     return count
 

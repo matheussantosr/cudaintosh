@@ -229,3 +229,35 @@ def test_real_models_match_sdpa(name):
     ids, mask = batch(model.config.vocab_size, B=3, T=160)
     assert_same_training_step(model, ids, mask, rtol=1e-3, atol=1e-3)
     assert not cudaintosh.report(model).fallbacks
+
+
+@pytest.mark.parametrize("kind", ["llama", "qwen2"])
+def test_norms_stay_switched_after_train_and_eval(kind):
+    """transformers resets the forward of its hub-kernel layers (RMSNorm) on model.train() / model.eval()."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Ops(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.names = set()
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.names.add(func._schema.name)
+            return func(*args, **(kwargs or {}))
+
+    model = tiny(kind)
+    cudaintosh.optimize(model, verbose=False)
+    model.eval()
+    model.train()
+    norm = model.model.norm
+    x = torch.randn(2, 5, norm.weight.numel(), device="mps")
+    with Ops() as ops:
+        y = norm(x)
+    assert "aten::rsqrt" not in ops.names  # the PyTorch RMSNorm would call rsqrt; the kernel launches no aten math
+    from cudaintosh.kernels.rmsnorm import rms_norm_reference
+
+    torch.testing.assert_close(y, rms_norm_reference(x, norm.weight, norm.variance_epsilon), rtol=1e-5, atol=1e-5)
+    assert type(norm).__name__ == f"{kind.capitalize()}RMSNorm"
+    cudaintosh.optimize(model, verbose=False)  # optimizing again does not stack subclasses
+    assert type(norm).__mro__[1].__name__ == type(norm).__name__ and not getattr(type(norm).__mro__[1], "_cudaintosh",
+                                                                                False)
